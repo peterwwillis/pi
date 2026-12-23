@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Added configurable timeout overrides for OAuth requests, callbacks, refresh, device-code expiry, OpenRouter models, Mistral response headers, and Codex WebSocket connects through `PI_TIMEOUT_*` environment variables and `configureTimeoutOverrides()` / `getAiTimeoutMs()` in `@earendil-works/pi-ai/utils/timeouts`
+
 ## [1.11.0] - 2026-12-21
 
 ### Added

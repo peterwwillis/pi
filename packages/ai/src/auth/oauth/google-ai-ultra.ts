@@ -8,6 +8,7 @@
  * loaded OAuth flow modules, never from browser-facing entry points.
  */
 
+import { getAiTimeoutMs, timeoutSignal } from "../../utils/timeouts.ts";
 import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
 import { generatePKCE } from "./pkce.ts";
@@ -26,8 +27,6 @@ const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const QUOTA_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
 const SCOPES = `openid email profile ${QUOTA_SCOPE}`;
 const CALLBACK_PATH = "/oauth2callback";
-// Long enough to finish a plan upgrade checkout in the browser.
-const CALLBACK_TIMEOUT_MS = 10 * 60 * 1000;
 const SIGN_IN_AGAIN = "Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.";
 const UNPAID_SERVICES_TERMS_URL = "https://ai.google.dev/gemini-api/terms#unpaid-services";
 
@@ -107,7 +106,7 @@ async function postToken(
 		method: "POST",
 		headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json", DPoP: dpop },
 		body: new URLSearchParams({ ...params, client_id: client.clientId, client_secret: client.clientSecret }),
-		signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+		signal: timeoutSignal("oauthRequestMs", signal),
 	});
 	const text = await response.text();
 	let body: TokenResponse;
@@ -166,7 +165,7 @@ async function login(client: GoogleAiUltraClient, interaction: ProviderAuthInter
 		// Finishing inside the callback lets the browser page show a failed exchange or check instead of "Signed in".
 		complete: finish,
 		signal: interaction.signal,
-		timeoutMs: CALLBACK_TIMEOUT_MS,
+		timeoutMs: getAiTimeoutMs("oauthGoogleCallbackMs"),
 	});
 
 	try {
