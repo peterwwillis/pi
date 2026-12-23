@@ -6,122 +6,100 @@ This fork keeps Pi close to upstream while carrying the configurable-timeouts ch
 
 | Branch | Purpose |
 |---|---|
-| `main` | Pristine mirror of `upstream/main`. Never commit directly. |
-| `feat/configurable-timeouts` | Topic branch for the upstream PR, rebased onto `upstream/main`. |
+| `main` | The fork's integration branch. Until the fork PR merges it mirrors `upstream/main`; after merge it holds the fork's changes. |
+| `upstream/main` | Pristine upstream tracking branch. Never commit locally. |
+| `feat/configurable-timeouts` | Topic branch for the PR inside this fork: <https://github.com/peterwwillis/pi/pull/1> |
 | `timeouts/v1.11.0` | The same change adapted to tag `v1.11.0`, for applying to a release checkout. |
 | `maintain/upstream-patches` | This document, the helper scripts, and the exported patch sets. |
 
+PRs stay in this fork. Do not open a PR, issue, or comment in `earendil-works/pi` unless the user directly asks for it.
+
 Exported patch sets live under `upstream/patches/`:
 
-- `upstream/patches/main/` applies to `upstream/main` (the next release).
+- `upstream/patches/main/` applies to the `main` base recorded in `base.txt` (currently `upstream/main` `2792f47500`).
 - `upstream/patches/v1.11.0/` applies to tag `v1.11.0`.
 
 Each directory has `base.txt` recording the target ref, base commit, branch, and head commit, plus numbered `*.patch` files produced with `git format-patch`.
 
 ## Remotes
 
-A fresh clone needs the upstream remote:
-
 ```sh
 git remote add upstream https://github.com/earendil-works/pi.git
 git fetch upstream --tags --prune
 ```
 
-Keep the fork's `main` equal to `upstream/main`:
+## PR inside the fork
+
+Make a topic branch, push it to the fork, and open the PR against the fork's `main`:
 
 ```sh
-git checkout main
-git fetch upstream --tags
-git merge --ff-only upstream/main
-git push origin main
+git push -u origin feat/<topic>
+gh pr create --repo peterwwillis/pi --base main --head feat/<topic>
 ```
 
-## Updating for a new upstream release or main
+The URL must be under `peterwwillis/pi`; `--repo earendil-works/pi` is never used here without direct user approval.
 
-The scripts and exported patches live on `maintain/upstream-patches`. Keep that branch checked out in a second worktree and invoke its scripts from the topic branch worktree:
+## After the PR merges: patch-set maintenance
+
+The fork's `main` now has the merged change. Keep it reproducible as a patch series relative to upstream:
+
+```sh
+git fetch upstream --tags --prune
+git checkout main
+git pull --ff-only origin main
+upstream/scripts/export-patchset.sh upstream/main main main
+```
+
+Commit the updated `upstream/patches/` on `maintain/upstream-patches`.
+
+When upstream publishes a new release or commits:
+
+```sh
+upstream/scripts/apply-patchset.sh upstream/main upstream/patches/main main-update
+# Resolve any conflicts, then run build/check/tests.
+upstream/scripts/verify-patchset.sh upstream/main upstream/patches/main --check
+git push --force-with-lease origin main-update:main
+git checkout main && git pull --ff-only origin main
+upstream/scripts/export-patchset.sh upstream/main main main
+```
+
+The same applies to a release tag after creating/updating a tag-specific branch:
+
+```sh
+git checkout -b timeouts/v1.11.1 v1.11.1
+git cherry-pick <base>..feat/configurable-timeouts
+upstream/scripts/export-patchset.sh v1.11.1 timeouts/v1.11.1 v1.11.1
+upstream/scripts/verify-patchset.sh v1.11.1 upstream/patches/v1.11.1
+```
+
+## Helper scripts
+
+The scripts and exported patches live on `maintain/upstream-patches`. Keep that branch checked out in a second worktree so its scripts and output directory stay available while you work on another branch:
 
 ```sh
 git worktree add ../pi-maintain maintain/upstream-patches
 ```
 
-1. Check out the branch you maintain (for example `feat/configurable-timeouts`).
-2. Run the sync script from that worktree with the target ref and the patch label:
-
-   ```sh
-   ../pi-maintain/upstream/scripts/sync-branch.sh upstream/main main
-   ```
-
-   The script rebases the current worktree's branch and writes the exported patches into the maintenance worktree.
-
-   For a release tag:
-
-   ```sh
-   git checkout -b timeouts/v1.11.1 v1.11.1
-   # Bring the topic commits over; see "Release branch" below.
-   ../pi-maintain/upstream/scripts/sync-branch.sh v1.11.1 v1.11.1
-   ```
-
-   The script fetches `upstream`, rebases the current branch onto the target, and regenerates the patch series.
-
-3. Push the updated topic branch to the fork with lease protection:
-
-   ```sh
-   git push --force-with-lease origin feat/configurable-timeouts
-   ```
-
-   If the upstream PR is open, GitHub updates the PR automatically. Do not force-push `main`.
-
-4. Verify the exported patch set on a fresh upstream checkout:
-
-   ```sh
-   ../pi-maintain/upstream/scripts/verify-patchset.sh v1.11.0 upstream/patches/v1.11.0
-   ../pi-maintain/upstream/scripts/verify-patchset.sh main upstream/patches/main --check
-   ```
-
-   The verifier clones upstream at the ref, applies every patch with `git apply`, then runs `npm ci --ignore-scripts`, `npm run hydrate:model-data`, `npm run build`, and the timeout tests. Add `--check` to also run `npm run check` (on old release tags that check can fail on the tag's own generated data or older lint baseline, unrelated to the patch). Use `--quick` to check only that the patches apply.
-
-5. Commit the changed `upstream/patches/` directory on `maintain/upstream-patches` and push that branch. Never merge the maintenance branch into `main` or into the PR branch.
-
-## Release branch
-
-A release tag can have different context around changed files (for example changelog headings or nearby imports). When a patch does not apply to a tag, create or rebase the release branch manually:
-
-```sh
-git fetch upstream --tags
-git checkout -b timeouts/v1.11.0 v1.11.0
-git cherry-pick <base>..feat/configurable-timeouts
-```
-
-Resolve the small context conflicts, keeping the release's surrounding code and adding the timeout changes. Then export and verify it:
-
-```sh
-../pi-maintain/upstream/scripts/sync-branch.sh v1.11.0 v1.11.0
-../pi-maintain/upstream/scripts/verify-patchset.sh v1.11.0 upstream/patches/v1.11.0
-```
-
-For the next release, replace `v1.11.0` with the new tag and repeat. Keep the PR branch based on `upstream/main`; keep release branches based on their tags.
+- `../pi-maintain/upstream/scripts/sync-branch.sh [target-ref] [label]` — fetch upstream, rebase the current topic branch onto `target-ref`, and export patches into `../pi-maintain/upstream/patches/<label>/`.
+- `../pi-maintain/upstream/scripts/export-patchset.sh <base-ref> [branch] [label]` — export an already-committed branch (for example merged `main`) relative to a base.
+- `../pi-maintain/upstream/scripts/apply-patchset.sh <upstream-ref> <patch-dir> [new-branch]` — create/reset a branch at the upstream ref and apply the patch series with `git am --3way`.
+- `../pi-maintain/upstream/scripts/verify-patchset.sh <upstream-ref> <patch-dir> [--quick|--check]` — fresh clone of upstream at the ref, apply patches, install/build/test. `--check` also runs `npm run check` (may fail on old release tags because of generated model data or older lint baselines).
 
 ## Conflict handling
 
-When `sync-branch.sh` stops in a rebase:
+When `sync-branch.sh` or `apply-patchset.sh` stops:
 
 1. `git status` lists the conflicted files.
-2. Keep upstream's surrounding changes and reapply our timeout lines on top. Conflicts here are normally one of:
-   - changelog headings (`## [Unreleased]` versus a release heading),
-   - an import line near the timeout import,
-   - a nearby timeout constant that upstream moved or changed.
-3. `git add <file>` and `git rebase --continue` until the rebase completes.
-4. Re-run the sync script with the same arguments to regenerate the patches.
-5. Run the verify script on `<target>` and `upstream/patches/<label>` before pushing.
-
-If a conflict is large or a timeout was added upstream, adapt the change rather than dropping it, and note the decision in the PR or the misc-tasks write-up.
+2. Keep upstream's surrounding code and reapply our timeout lines on top. Typical conflicts are changelog headings, nearby imports, or a moved/changed timeout constant.
+3. `git add <file>` and `git rebase --continue` (or `git am --continue`) until complete.
+4. Re-export the patch set for the new base and run `verify-patchset.sh` before pushing.
 
 ## Proof runs
 
-The workflow was exercised on both targets in this fork:
-
 - `upstream/patches/v1.11.0/0001-feat-timeouts.patch` applied to a fresh `v1.11.0` clone, built, and passed the timeout tests. (`npm run check` on that tag is noisy today because of generated model data and lint baseline warnings; see the misc-tasks log.)
 - `upstream/patches/main/0001-feat-timeouts.patch` applied to a fresh `main` clone, built, passed `npm run check`, and passed the timeout tests.
+- Generic skill scripts exported the Pi fork patch series and applied the `v1.11.0` patch series onto a fresh `v1.11.0` branch with `git am --3way`.
+- Full Pi suite on PR `peterwwillis/pi#1`: 26800 passed; 7 failures reproduce on clean `main` with the same in-home temp dir because the tests walk ancestors and see `~/.agents/skills`; 1 OAuth socket test was flaky in the full run and passed alone.
 
 Commands and results are recorded in the misc-tasks repo at
 `2026-12-23-pi-timeouts-fork/pi-timeouts-fork-log.md`.
