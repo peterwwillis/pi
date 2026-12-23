@@ -54,7 +54,7 @@ fi
 
 outdir="$maint_root/upstream/patches/$label"
 mkdir -p "$outdir"
-find "$outdir" -maxdepth 1 -type f \( -name '*.patch' -o -name 'base.txt' \) -delete
+rm -f "$outdir"/*.patch "$outdir"/base.txt
 
 count=$(git rev-list --count "${target}..HEAD")
 if [ "$count" -eq 0 ]; then
