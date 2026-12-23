@@ -1,0 +1,2607 @@
+From 91ed9b213c88861c953f4901fcca69c76aba3f7a Mon Sep 17 00:00:00 2001
+From: Peter W <git@mutable.cc>
+Date: Wed, 23 Dec 2026 18:14:01 -0500
+Subject: [PATCH] feat(timeouts): make hard-coded timeouts configurable
+
+Adds a timeouts settings object and matching PI_TIMEOUT_* environment variables, with environment > settings > default precedence and validation. Covers startup model/credential resolution (including the 15s startup and 10s credential command timeouts), OAuth, catalogs, MCP, llama.cpp, helper commands, and other operation timeouts in pi-ai and coding-agent. Defaults preserve current behavior.
+
+# Conflicts:
+#	packages/ai/CHANGELOG.md
+#	packages/ai/src/auth/oauth/google-ai-ultra.ts
+#	packages/coding-agent/CHANGELOG.md
+---
+ packages/ai/CHANGELOG.md                      |   6 +
+ packages/ai/README.md                         |   4 +
+ packages/ai/src/api/mistral-conversations.ts  |   3 +-
+ packages/ai/src/api/openai-codex-responses.ts |   4 +-
+ packages/ai/src/auth/oauth/anthropic.ts       |   3 +-
+ packages/ai/src/auth/oauth/github-copilot.ts  |   7 +-
+ packages/ai/src/auth/oauth/google-ai-ultra.ts |   7 +-
+ packages/ai/src/auth/oauth/kimi-coding.ts     |  11 +-
+ packages/ai/src/auth/oauth/meta.ts            |   4 +-
+ packages/ai/src/auth/oauth/openai-codex.ts    |   9 +-
+ packages/ai/src/auth/oauth/openrouter.ts      |   7 +-
+ packages/ai/src/auth/resolve.ts               |   5 +-
+ .../src/providers/openrouter-user-models.ts   |   5 +-
+ packages/ai/src/utils/abort.ts                |  73 +++++
+ packages/ai/src/utils/timeouts.ts             |  19 ++
+ packages/ai/test/timeouts.test.ts             |  79 +++++
+ packages/coding-agent/CHANGELOG.md            |   6 +
+ .../docs/environment-variables.md             |   1 +
+ packages/coding-agent/docs/settings.md        |  60 ++++
+ .../coding-agent/schemas/settings.schema.json | 285 ++++++++++++++++++
+ packages/coding-agent/src/cli/auth-login.ts   |   3 +-
+ packages/coding-agent/src/core/exec.ts        |   4 +-
+ .../coding-agent/src/core/http-dispatcher.ts  |   4 +-
+ .../coding-agent/src/core/model-resolver.ts   |   3 +-
+ .../coding-agent/src/core/package-manager.ts  |  27 +-
+ .../src/core/remote-catalog-provider.ts       |   4 +-
+ .../src/core/resolve-config-value.ts          |   5 +-
+ .../coding-agent/src/core/settings-manager.ts |   5 +
+ .../coding-agent/src/core/settings-schema.ts  |  57 ++++
+ packages/coding-agent/src/core/timeouts.ts    | 142 +++++++++
+ .../src/extensions/codemode/execute.ts        |  20 +-
+ .../src/extensions/llama/client.ts            |   4 +-
+ .../src/extensions/llama/huggingface.ts       |   4 +-
+ .../src/extensions/llama/index.ts             |   3 +-
+ .../coding-agent/src/extensions/mcp/cli.ts    |   5 +-
+ .../coding-agent/src/extensions/mcp/index.ts  |   5 +-
+ .../coding-agent/src/extensions/mcp/oauth.ts  |   9 +-
+ .../src/extensions/mcp/runtime.ts             |   7 +-
+ packages/coding-agent/src/main.ts             |  25 +-
+ .../interactive/components/easter-egg-3d.ts   |   3 +-
+ .../interactive/components/model-selector.ts  |   3 +-
+ .../src/modes/interactive/interactive-mode.ts |  25 +-
+ .../interactive/theme/theme-controller.ts     |   4 +-
+ .../coding-agent/src/modes/rpc/rpc-client.ts  |  15 +-
+ .../coding-agent/src/package-manager-cli.ts   |   7 +-
+ .../coding-agent/src/utils/child-process.ts   |   5 +-
+ .../src/utils/clipboard-command.ts            |   3 +-
+ .../coding-agent/src/utils/clipboard-image.ts |  12 +-
+ packages/coding-agent/src/utils/clipboard.ts  |  14 +-
+ .../coding-agent/src/utils/flush-stdout.ts    |   4 +-
+ packages/coding-agent/src/utils/shell.ts      |  13 +-
+ .../coding-agent/src/utils/tools-manager.ts   |   8 +-
+ .../coding-agent/src/utils/version-check.ts   |   4 +-
+ packages/coding-agent/test/timeouts.test.ts   |  96 ++++++
+ 54 files changed, 1003 insertions(+), 147 deletions(-)
+ create mode 100644 packages/ai/src/utils/timeouts.ts
+ create mode 100644 packages/ai/test/timeouts.test.ts
+ create mode 100644 packages/coding-agent/src/core/timeouts.ts
+ create mode 100644 packages/coding-agent/test/timeouts.test.ts
+
+diff --git a/packages/ai/CHANGELOG.md b/packages/ai/CHANGELOG.md
+index 5cca4d6f4f..1465acca90 100644
+--- a/packages/ai/CHANGELOG.md
++++ b/packages/ai/CHANGELOG.md
+@@ -1,5 +1,11 @@
+ # Changelog
+ 
++## [Unreleased]
++
++### Added
++
++- Added configurable timeout overrides for OAuth requests, callbacks, refresh, device-code expiry, OpenRouter models, Mistral response headers, and Codex WebSocket connects through `PI_TIMEOUT_*` environment variables and `configureTimeoutOverrides()` / `getAiTimeoutMs()` in `@earendil-works/pi-ai/utils/timeouts`
++
+ ## [1.11.0] - 2026-12-21
+ 
+ ### Added
+diff --git a/packages/ai/README.md b/packages/ai/README.md
+index 07bbfeeee4..e589441230 100644
+--- a/packages/ai/README.md
++++ b/packages/ai/README.md
+@@ -1344,6 +1344,10 @@ const response = await models.complete(openRouterModel, context, {
+ 
+ Callbacks are awaited in stream order, so slow callbacks delay stream consumption and thrown errors fail the request. SDK-backed adapters can expose only fields retained by their SDK.
+ 
++## Timeouts
++
++Built-in request timeouts can be overridden for each operation with a `PI_TIMEOUT_<NAME>` environment variable, normalized from the timeout name to upper snake case. For example, `PI_TIMEOUT_OAUTH_REFRESH_MS` changes the OAuth refresh timeout (default `15000`) and `PI_TIMEOUT_CODEX_WEBSOCKET_CONNECT_MS` changes the Codex WebSocket connect timeout (default `15000`). Hosts can also pass overrides to `configureTimeoutOverrides()` from `@earendil-works/pi-ai/utils/timeouts`; an environment variable takes precedence over a host override. Defaults are exported as `AI_TIMEOUT_DEFAULTS`. See [Timeouts](https://pi.dev/docs/settings#timeouts) in Pi's settings reference for the full list and precedence.
++
+ ## Custom Providers
+ 
+ ### createProvider()
+diff --git a/packages/ai/src/api/mistral-conversations.ts b/packages/ai/src/api/mistral-conversations.ts
+index 4a7a8e7081..25c4f55d75 100644
+--- a/packages/ai/src/api/mistral-conversations.ts
++++ b/packages/ai/src/api/mistral-conversations.ts
+@@ -23,6 +23,7 @@ import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+ import { SseDecoder } from "../utils/sse.ts";
+ import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
+ import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
++import { getAiTimeoutMs } from "../utils/timeouts.ts";
+ import { getCurrentTools, resolveTranscript } from "../utils/transcript.ts";
+ import { getJsonSchemaToolParameters, resolveJsonSchemaStrictSampling } from "./constrained-sampling.ts";
+ import { buildBaseOptions } from "./simple-options.ts";
+@@ -300,7 +301,7 @@ async function requestMistralStream(
+ 	const headers = buildMistralHeaders(model, apiKey, options);
+ 	// The timeout covers only the wait for response headers. Long streams (e.g. extended thinking)
+ 	// must not be cut off by a fixed deadline; body stalls are left to the HTTP client idle timeout.
+-	const timeoutMs = options?.timeoutMs ?? 60_000;
++	const timeoutMs = options?.timeoutMs ?? getAiTimeoutMs("mistralResponseHeadersMs");
+ 	const headerTimeoutSignal = AbortSignal.timeout(timeoutMs);
+ 	const combinedSignal = combineAbortSignals([options?.signal, headerTimeoutSignal]);
+ 	let response: Response;
+diff --git a/packages/ai/src/api/openai-codex-responses.ts b/packages/ai/src/api/openai-codex-responses.ts
+index 04654ed1f6..4e8e2bbe23 100644
+--- a/packages/ai/src/api/openai-codex-responses.ts
++++ b/packages/ai/src/api/openai-codex-responses.ts
+@@ -31,6 +31,7 @@ import { headersToRecord } from "../utils/headers.ts";
+ import { getIdentityHeaders } from "../utils/identity.ts";
+ import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
+ import { SseDecoder } from "../utils/sse.ts";
++import { getAiTimeoutMs } from "../utils/timeouts.ts";
+ import { getDeclaredTools, normalizeContext, resolveTranscript } from "../utils/transcript.ts";
+ import { uuidv7 } from "../utils/uuid.ts";
+ import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
+@@ -47,7 +48,6 @@ const JWT_CLAIM_PATH = "https://api.openai.com/auth" as const;
+ const DEFAULT_MAX_RETRIES = 0;
+ const BASE_DELAY_MS = 1000;
+ const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
+-const DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS = 15_000;
+ // The Codex backend accepts zstd-compressed request bodies on the SSE responses
+ // endpoint (the same endpoint the official Codex client compresses against).
+ const REQUEST_COMPRESSION_ZSTD_LEVEL = 3;
+@@ -1096,7 +1096,7 @@ async function connectWebSocket(
+ 	url: string,
+ 	headers: Headers,
+ 	signal?: AbortSignal,
+-	connectTimeoutMs = DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS,
++	connectTimeoutMs = getAiTimeoutMs("codexWebsocketConnectMs"),
+ 	env?: ProviderEnv,
+ ): Promise<WebSocketLike> {
+ 	const WebSocketCtor = await getWebSocketConstructor(env);
+diff --git a/packages/ai/src/auth/oauth/anthropic.ts b/packages/ai/src/auth/oauth/anthropic.ts
+index 28b36d493e..f6077de3b1 100644
+--- a/packages/ai/src/auth/oauth/anthropic.ts
++++ b/packages/ai/src/auth/oauth/anthropic.ts
+@@ -6,6 +6,7 @@
+  */
+ 
+ import { getProviderEnvValue } from "../../utils/provider-env.ts";
++import { timeoutSignal } from "../../utils/timeouts.ts";
+ import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+ import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
+ import { generatePKCE } from "./pkce.ts";
+@@ -81,7 +82,7 @@ async function postJson(url: string, body: Record<string, string | number>, sign
+ 			Accept: "application/json",
+ 		},
+ 		body: JSON.stringify(body),
+-		signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
++		signal: timeoutSignal("oauthRequestMs", signal),
+ 	});
+ 
+ 	const responseBody = await response.text();
+diff --git a/packages/ai/src/auth/oauth/github-copilot.ts b/packages/ai/src/auth/oauth/github-copilot.ts
+index 49bfa2f36f..b5fc220393 100644
+--- a/packages/ai/src/auth/oauth/github-copilot.ts
++++ b/packages/ai/src/auth/oauth/github-copilot.ts
+@@ -4,6 +4,7 @@
+ 
+ import { GITHUB_COPILOT_MODELS } from "../../providers/github-copilot.models.ts";
+ import { sleep } from "../../utils/sleep.ts";
++import { getAiTimeoutMs, timeoutSignal } from "../../utils/timeouts.ts";
+ import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+ import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
+ import { trustedHttpUrl } from "./trusted-url.ts";
+@@ -153,7 +154,7 @@ async function fetchWithRateLimitRetry(
+ 	for (let retry = 0; ; retry++) {
+ 		const response = await fetch(url, {
+ 			...init,
+-			signal: AbortSignal.any([requestSignal, AbortSignal.timeout(5000)]),
++			signal: timeoutSignal("oauthCopilotRequestMs", requestSignal),
+ 		});
+ 		if (response.status !== 429 || retry === retryPolicy.maxRetries) return response;
+ 
+@@ -397,7 +398,7 @@ async function enableGitHubCopilotModel(
+ 				body: JSON.stringify({ state: "enabled" }),
+ 			},
+ 			signal,
+-			{ maxRetries: 2, maxElapsedMs: 5000 },
++			{ maxRetries: 2, maxElapsedMs: getAiTimeoutMs("oauthCopilotRequestMs") },
+ 		);
+ 	} catch (error) {
+ 		if (signal.aborted) throw error;
+@@ -467,7 +468,7 @@ async function loginGitHubCopilot(interaction: ProviderAuthInteraction): Promise
+ 		interaction.signal,
+ 		{
+ 			maxRetries: 2,
+-			maxElapsedMs: 5000,
++			maxElapsedMs: getAiTimeoutMs("oauthCopilotRequestMs"),
+ 		},
+ 	);
+ 	let enabledModelIds: string[] = [];
+diff --git a/packages/ai/src/auth/oauth/google-ai-ultra.ts b/packages/ai/src/auth/oauth/google-ai-ultra.ts
+index ff50f92657..5e72f29024 100644
+--- a/packages/ai/src/auth/oauth/google-ai-ultra.ts
++++ b/packages/ai/src/auth/oauth/google-ai-ultra.ts
+@@ -8,6 +8,7 @@
+  * loaded OAuth flow modules, never from browser-facing entry points.
+  */
+ 
++import { getAiTimeoutMs, timeoutSignal } from "../../utils/timeouts.ts";
+ import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+ import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
+ import { generatePKCE } from "./pkce.ts";
+@@ -26,8 +27,6 @@ const TOKEN_URL = "https://oauth2.googleapis.com/token";
+ const QUOTA_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
+ const SCOPES = `openid email profile ${QUOTA_SCOPE}`;
+ const CALLBACK_PATH = "/oauth2callback";
+-// Long enough to finish a plan upgrade checkout in the browser.
+-const CALLBACK_TIMEOUT_MS = 10 * 60 * 1000;
+ const SIGN_IN_AGAIN = "Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.";
+ const UNPAID_SERVICES_TERMS_URL = "https://ai.google.dev/gemini-api/terms#unpaid-services";
+ 
+@@ -107,7 +106,7 @@ async function postToken(
+ 		method: "POST",
+ 		headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json", DPoP: dpop },
+ 		body: new URLSearchParams({ ...params, client_id: client.clientId, client_secret: client.clientSecret }),
+-		signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
++		signal: timeoutSignal("oauthRequestMs", signal),
+ 	});
+ 	const text = await response.text();
+ 	let body: TokenResponse;
+@@ -166,7 +165,7 @@ async function login(client: GoogleAiUltraClient, interaction: ProviderAuthInter
+ 		// Finishing inside the callback lets the browser page show a failed exchange or check instead of "Signed in".
+ 		complete: finish,
+ 		signal: interaction.signal,
+-		timeoutMs: CALLBACK_TIMEOUT_MS,
++		timeoutMs: getAiTimeoutMs("oauthGoogleCallbackMs"),
+ 	});
+ 
+ 	try {
+diff --git a/packages/ai/src/auth/oauth/kimi-coding.ts b/packages/ai/src/auth/oauth/kimi-coding.ts
+index a7748c824d..e898ced267 100644
+--- a/packages/ai/src/auth/oauth/kimi-coding.ts
++++ b/packages/ai/src/auth/oauth/kimi-coding.ts
+@@ -8,15 +8,14 @@
+ 
+ import { getProviderEnvValue } from "../../utils/provider-env.ts";
+ import { sleep } from "../../utils/sleep.ts";
++import { getAiTimeoutMs, timeoutSignal } from "../../utils/timeouts.ts";
+ import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+ import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
+ import { trustedHttpUrl } from "./trusted-url.ts";
+ 
+ const CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098";
+ const DEFAULT_OAUTH_HOST = "https://auth.kimi.com";
+-const DEVICE_CODE_TIMEOUT_SECONDS = 15 * 60;
+ const DEFAULT_POLL_INTERVAL_SECONDS = 5;
+-const REQUEST_TIMEOUT_MS = 30 * 1000;
+ const REFRESH_MAX_RETRIES = 3;
+ 
+ type DeviceAuthorization = {
+@@ -40,7 +39,11 @@ function getOauthHost(): string {
+ }
+ 
+ function requestSignal(signal: AbortSignal): AbortSignal {
+-	return AbortSignal.any([AbortSignal.timeout(REQUEST_TIMEOUT_MS), signal]);
++	return timeoutSignal("oauthRequestMs", signal);
++}
++
++function deviceCodeTimeoutSeconds(): number {
++	return Math.max(1, Math.ceil(getAiTimeoutMs("oauthDeviceCodeMs") / 1000));
+ }
+ 
+ function formUrlEncode(fields: Record<string, string>): string {
+@@ -95,7 +98,7 @@ async function startDeviceAuthorization(oauthHost: string, signal: AbortSignal):
+ 		expiresInSeconds:
+ 			typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0
+ 				? expiresIn
+-				: DEVICE_CODE_TIMEOUT_SECONDS,
++				: deviceCodeTimeoutSeconds(),
+ 	};
+ }
+ 
+diff --git a/packages/ai/src/auth/oauth/meta.ts b/packages/ai/src/auth/oauth/meta.ts
+index 24a692f8f5..1555601c00 100644
+--- a/packages/ai/src/auth/oauth/meta.ts
++++ b/packages/ai/src/auth/oauth/meta.ts
+@@ -13,6 +13,7 @@
+  * user must sign in again.
+  */
+ 
++import { timeoutSignal } from "../../utils/timeouts.ts";
+ import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+ import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
+ import { trustedHttpUrl } from "./trusted-url.ts";
+@@ -24,7 +25,6 @@ const DEVICE_AUTHORIZATION_URL = `${AUTH_HOST}/oidc/device/authorization/`;
+ const DEVICE_TOKEN_URL = `${AUTH_HOST}/oidc/device/token/`;
+ const API_KEY_MINT_URL = "https://api.meta.ai/muse-code/key";
+ const API_KEY_LIFETIME_MS = 24 * 60 * 60 * 1000;
+-const REQUEST_TIMEOUT_MS = 30 * 1000;
+ 
+ type DeviceAuthorization = {
+ 	deviceCode: string;
+@@ -35,7 +35,7 @@ type DeviceAuthorization = {
+ };
+ 
+ function requestSignal(signal: AbortSignal): AbortSignal {
+-	return AbortSignal.any([AbortSignal.timeout(REQUEST_TIMEOUT_MS), signal]);
++	return timeoutSignal("oauthRequestMs", signal);
+ }
+ 
+ async function readJson(response: Response): Promise<Record<string, unknown> | null> {
+diff --git a/packages/ai/src/auth/oauth/openai-codex.ts b/packages/ai/src/auth/oauth/openai-codex.ts
+index 1a01813805..adfe3936b3 100644
+--- a/packages/ai/src/auth/oauth/openai-codex.ts
++++ b/packages/ai/src/auth/oauth/openai-codex.ts
+@@ -14,6 +14,7 @@ if (typeof process !== "undefined" && (process.versions?.node || process.version
+ }
+ 
+ import { getProviderEnvValue } from "../../utils/provider-env.ts";
++import { getAiTimeoutMs } from "../../utils/timeouts.ts";
+ import type { LoginOptions, OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+ import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
+ import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
+@@ -28,7 +29,9 @@ const DEVICE_USER_CODE_URL = `${AUTH_BASE_URL}/api/accounts/deviceauth/usercode`
+ const DEVICE_TOKEN_URL = `${AUTH_BASE_URL}/api/accounts/deviceauth/token`;
+ const DEVICE_VERIFICATION_URI = `${AUTH_BASE_URL}/codex/device`;
+ const DEVICE_REDIRECT_URI = `${AUTH_BASE_URL}/deviceauth/callback`;
+-const DEVICE_CODE_TIMEOUT_SECONDS = 15 * 60;
++function deviceCodeTimeoutSeconds(): number {
++	return Math.max(1, Math.ceil(getAiTimeoutMs("oauthDeviceCodeMs") / 1000));
++}
+ const OPENAI_CODEX_BROWSER_LOGIN_METHOD = "browser";
+ const OPENAI_CODEX_DEVICE_CODE_LOGIN_METHOD = "device_code";
+ const SCOPE = "openid profile email offline_access";
+@@ -231,7 +234,7 @@ async function startOpenAICodexDeviceAuth(signal: AbortSignal): Promise<DeviceAu
+ async function pollOpenAICodexDeviceAuth(device: DeviceAuthInfo, signal: AbortSignal): Promise<DeviceTokenSuccess> {
+ 	return pollOAuthDeviceCodeFlow<DeviceTokenSuccess>({
+ 		intervalSeconds: device.intervalSeconds,
+-		expiresInSeconds: DEVICE_CODE_TIMEOUT_SECONDS,
++		expiresInSeconds: deviceCodeTimeoutSeconds(),
+ 		signal,
+ 		poll: async () => {
+ 			const response = await fetchWithLoginCancellation(DEVICE_TOKEN_URL, {
+@@ -345,7 +348,7 @@ async function loginOpenAICodexDeviceCode(interaction: ProviderAuthInteraction):
+ 		userCode: device.userCode,
+ 		verificationUri: DEVICE_VERIFICATION_URI,
+ 		intervalSeconds: device.intervalSeconds,
+-		expiresInSeconds: DEVICE_CODE_TIMEOUT_SECONDS,
++		expiresInSeconds: deviceCodeTimeoutSeconds(),
+ 	});
+ 	const code = await pollOpenAICodexDeviceAuth(device, interaction.signal);
+ 	return exchangeAuthorizationCodeForCredentials(
+diff --git a/packages/ai/src/auth/oauth/openrouter.ts b/packages/ai/src/auth/oauth/openrouter.ts
+index 7d6e2863cb..282070727e 100644
+--- a/packages/ai/src/auth/oauth/openrouter.ts
++++ b/packages/ai/src/auth/oauth/openrouter.ts
+@@ -12,14 +12,13 @@
+  */
+ 
+ import { getProviderEnvValue } from "../../utils/provider-env.ts";
++import { getAiTimeoutMs } from "../../utils/timeouts.ts";
+ import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+ import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
+ import { generatePKCE } from "./pkce.ts";
+ 
+ const AUTHORIZE_URL = "https://openrouter.ai/auth";
+ const TOKEN_URL = "https://openrouter.ai/api/v1/auth/keys";
+-const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
+-const TOKEN_EXCHANGE_TIMEOUT_MS = 30_000;
+ 
+ function getCallbackHost(): string {
+ 	return getProviderEnvValue("PI_OAUTH_CALLBACK_HOST") || "127.0.0.1";
+@@ -66,7 +65,7 @@ async function exchangeAuthorizationCode(
+ 	signal.addEventListener("abort", onAbort, { once: true });
+ 	const timeout = setTimeout(
+ 		() => controller.abort(new Error("OpenRouter OAuth token exchange timed out")),
+-		TOKEN_EXCHANGE_TIMEOUT_MS,
++		getAiTimeoutMs("oauthRequestMs"),
+ 	);
+ 
+ 	let response: Response;
+@@ -120,7 +119,7 @@ async function loginOpenRouter(interaction: ProviderAuthInteraction): Promise<OA
+ 		path: `/oauth/callback/${crypto.randomUUID()}`,
+ 		complete: (code) => exchangeAuthorizationCode(code, verifier, interaction.signal),
+ 		signal: interaction.signal,
+-		timeoutMs: LOGIN_TIMEOUT_MS,
++		timeoutMs: getAiTimeoutMs("oauthOpenRouterCallbackMs"),
+ 	});
+ 
+ 	try {
+diff --git a/packages/ai/src/auth/resolve.ts b/packages/ai/src/auth/resolve.ts
+index dfeb0300ee..3aeaebefa6 100644
+--- a/packages/ai/src/auth/resolve.ts
++++ b/packages/ai/src/auth/resolve.ts
+@@ -1,5 +1,5 @@
+ import type { ProviderEnv } from "../types.ts";
+-import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
++import { operationSignal, raceWithAbortSignal, timeoutSignal } from "../utils/abort.ts";
+ import { ModelsError } from "../utils/models-error.ts";
+ 
+ export { ModelsError, type ModelsErrorCode } from "../utils/models-error.ts";
+@@ -100,7 +100,6 @@ function overlayEnvAuthContext(base: AuthContext, env: ProviderEnv): AuthContext
+ }
+ 
+ const DEFAULT_OAUTH_MINIMUM_VALIDITY_MS = 5 * 60 * 1000;
+-const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 15_000;
+ 
+ /**
+  * Refresh a stored OAuth credential under the credential-store lock and persist
+@@ -137,7 +136,7 @@ export async function refreshStoredOAuthCredential(
+ 				if (current?.type !== "oauth") return undefined; // logged out meanwhile
+ 				if (!needsRefresh(current)) return undefined; // another process/request refreshed
+ 				try {
+-					return await oauth.refresh(current, AbortSignal.timeout(DEFAULT_OAUTH_REFRESH_TIMEOUT_MS));
++					return await oauth.refresh(current, timeoutSignal("oauthRefreshMs"));
+ 				} catch (error) {
+ 					throw new ModelsError("oauth", `OAuth refresh failed for ${providerId}`, { cause: error });
+ 				}
+diff --git a/packages/ai/src/providers/openrouter-user-models.ts b/packages/ai/src/providers/openrouter-user-models.ts
+index 775e2394a3..9e695b7741 100644
+--- a/packages/ai/src/providers/openrouter-user-models.ts
++++ b/packages/ai/src/providers/openrouter-user-models.ts
+@@ -4,13 +4,12 @@
+ import type { RefreshModelsContext } from "../models.ts";
+ import type { AnyModel } from "../types.ts";
+ import { isModelType } from "../utils/model-operations.ts";
++import { timeoutSignal } from "../utils/timeouts.ts";
+ import { type OpenRouterModel, openRouterCost } from "./openrouter-api.ts";
+ 
+ /** OpenRouter's API address, the provider's default. */
+ export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+ 
+-const OPENROUTER_USER_MODELS_TIMEOUT_MS = 15_000;
+-
+ /** What `personalizeOpenRouterCatalog` reads of a refresh: the key, the provider's address and the refresh's signal. */
+ export type PersonalizeContext = Pick<RefreshModelsContext, "credential" | "baseUrl" | "signal">;
+ 
+@@ -30,7 +29,7 @@ export async function personalizeOpenRouterCatalog(
+ 	if (!key) return catalog;
+ 	const response = await fetch(`${(context.baseUrl ?? OPENROUTER_BASE_URL).replace(/\/+$/, "")}/models/user`, {
+ 		headers: { accept: "application/json", authorization: `Bearer ${key}` },
+-		signal: AbortSignal.any([context.signal, AbortSignal.timeout(OPENROUTER_USER_MODELS_TIMEOUT_MS)]),
++		signal: timeoutSignal("openrouterModelsMs", context.signal),
+ 	});
+ 	if (response.status === 401 || response.status === 403 || response.status === 404) return catalog;
+ 	if (!response.ok) throw new Error(`OpenRouter model list request failed: ${response.status}`);
+diff --git a/packages/ai/src/utils/abort.ts b/packages/ai/src/utils/abort.ts
+index 5d76d19f41..93b82942db 100644
+--- a/packages/ai/src/utils/abort.ts
++++ b/packages/ai/src/utils/abort.ts
+@@ -48,3 +48,76 @@ export function raceWithAbortSignal<T>(operation: Promise<T>, signal: AbortSigna
+ 		if (signal.aborted) onAbort();
+ 	});
+ }
++
++// =============================================================================
++// Configurable timeouts
++
++/** Largest delay Node timers accept; larger values are clamped to this. */
++export const MAX_TIMEOUT_MS = 2_147_483_647;
++
++export const AI_TIMEOUT_DEFAULTS = {
++	oauthRequestMs: 30_000,
++	oauthCopilotRequestMs: 5_000,
++	oauthDeviceCodeMs: 15 * 60 * 1000,
++	oauthGoogleCallbackMs: 10 * 60 * 1000,
++	oauthOpenRouterCallbackMs: 5 * 60 * 1000,
++	oauthRefreshMs: 15_000,
++	openrouterModelsMs: 15_000,
++	mistralResponseHeadersMs: 60_000,
++	codexWebsocketConnectMs: 15_000,
++} as const;
++
++export type AiTimeoutName = keyof typeof AI_TIMEOUT_DEFAULTS;
++
++const timeoutOverrides = new Map<string, number>();
++
++/** `PI_TIMEOUT_` followed by the setting name in upper snake case. */
++export function timeoutEnvVarName(name: string): string {
++	const snake = name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toUpperCase();
++	return `PI_TIMEOUT_${snake}`;
++}
++
++/** Parse a timeout in milliseconds. Returns undefined for invalid values; clamps to the timer limit. */
++export function parseTimeoutMs(value: unknown): number | undefined {
++	if (typeof value === "string") {
++		const trimmed = value.trim();
++		if (trimmed.length === 0) return undefined;
++		return parseTimeoutMs(Number(trimmed));
++	}
++	if (typeof value !== "number" || !Number.isFinite(value) || value < 1) return undefined;
++	return Math.min(Math.floor(value), MAX_TIMEOUT_MS);
++}
++
++function readTimeoutEnv(name: string): string | undefined {
++	return typeof process !== "undefined" ? process.env[timeoutEnvVarName(name)] : undefined;
++}
++
++/** Resolve a timeout: environment variable, host override, then default. */
++export function resolveTimeoutMs(name: string, defaultValue: number): number {
++	const envValue = parseTimeoutMs(readTimeoutEnv(name));
++	if (envValue !== undefined) return envValue;
++	return timeoutOverrides.get(name) ?? defaultValue;
++}
++
++/** Replace host overrides (normally from settings.json). Invalid values are ignored. */
++export function configureTimeoutOverrides(overrides: object): void {
++	timeoutOverrides.clear();
++	for (const [name, value] of Object.entries(overrides)) {
++		const parsed = parseTimeoutMs(value);
++		if (parsed !== undefined) timeoutOverrides.set(name, parsed);
++	}
++}
++
++/** Clear host overrides. Exported for tests and hosts that tear down their settings. */
++export function resetTimeoutOverrides(): void {
++	timeoutOverrides.clear();
++}
++
++export function getAiTimeoutMs(name: AiTimeoutName): number {
++	return resolveTimeoutMs(name, AI_TIMEOUT_DEFAULTS[name]);
++}
++
++export function timeoutSignal(name: AiTimeoutName, signal?: AbortSignal): AbortSignal {
++	const timeout = AbortSignal.timeout(getAiTimeoutMs(name));
++	return signal ? AbortSignal.any([signal, timeout]) : timeout;
++}
+diff --git a/packages/ai/src/utils/timeouts.ts b/packages/ai/src/utils/timeouts.ts
+new file mode 100644
+index 0000000000..981a681f63
+--- /dev/null
++++ b/packages/ai/src/utils/timeouts.ts
+@@ -0,0 +1,19 @@
++/**
++ * Public timeout configuration entry point for pi-ai and Pi applications.
++ *
++ * The implementation lives in abort.ts so the `@earendil-works/pi-ai/models`
++ * entry point does not pull in another module.
++ */
++
++export {
++	AI_TIMEOUT_DEFAULTS,
++	type AiTimeoutName,
++	configureTimeoutOverrides,
++	getAiTimeoutMs,
++	MAX_TIMEOUT_MS,
++	parseTimeoutMs,
++	resetTimeoutOverrides,
++	resolveTimeoutMs,
++	timeoutEnvVarName,
++	timeoutSignal,
++} from "./abort.ts";
+diff --git a/packages/ai/test/timeouts.test.ts b/packages/ai/test/timeouts.test.ts
+new file mode 100644
+index 0000000000..3544dbdcfc
+--- /dev/null
++++ b/packages/ai/test/timeouts.test.ts
+@@ -0,0 +1,79 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import {
++	AI_TIMEOUT_DEFAULTS,
++	configureTimeoutOverrides,
++	getAiTimeoutMs,
++	MAX_TIMEOUT_MS,
++	parseTimeoutMs,
++	resetTimeoutOverrides,
++	timeoutEnvVarName,
++	timeoutSignal,
++} from "../src/utils/timeouts.ts";
++
++afterEach(() => {
++	resetTimeoutOverrides();
++	vi.unstubAllEnvs();
++});
++
++describe("timeout configuration", () => {
++	it("keeps the existing pi-ai timeout defaults", () => {
++		expect(AI_TIMEOUT_DEFAULTS).toEqual({
++			oauthRequestMs: 30_000,
++			oauthCopilotRequestMs: 5_000,
++			oauthDeviceCodeMs: 900_000,
++			oauthGoogleCallbackMs: 600_000,
++			oauthOpenRouterCallbackMs: 300_000,
++			oauthRefreshMs: 15_000,
++			openrouterModelsMs: 15_000,
++			mistralResponseHeadersMs: 60_000,
++			codexWebsocketConnectMs: 15_000,
++		});
++	});
++
++	it("derives environment variable names from timeout names", () => {
++		expect(timeoutEnvVarName("credentialCommandMs")).toBe("PI_TIMEOUT_CREDENTIAL_COMMAND_MS");
++		expect(timeoutEnvVarName("oauthOpenRouterCallbackMs")).toBe("PI_TIMEOUT_OAUTH_OPEN_ROUTER_CALLBACK_MS");
++	});
++
++	it("parses positive millisecond values and rejects invalid ones", () => {
++		expect(parseTimeoutMs(1500)).toBe(1500);
++		expect(parseTimeoutMs("2500")).toBe(2500);
++		expect(parseTimeoutMs(10.9)).toBe(10);
++		expect(parseTimeoutMs(MAX_TIMEOUT_MS + 1000)).toBe(MAX_TIMEOUT_MS);
++		for (const invalid of [undefined, null, "", "abc", 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
++			expect(parseTimeoutMs(invalid)).toBeUndefined();
++		}
++	});
++
++	it("resolves environment, then host override, then default", () => {
++		expect(getAiTimeoutMs("oauthRefreshMs")).toBe(15_000);
++
++		configureTimeoutOverrides({ oauthRefreshMs: 45_000 });
++		expect(getAiTimeoutMs("oauthRefreshMs")).toBe(45_000);
++
++		vi.stubEnv("PI_TIMEOUT_OAUTH_REFRESH_MS", "60000");
++		expect(getAiTimeoutMs("oauthRefreshMs")).toBe(60_000);
++
++		vi.stubEnv("PI_TIMEOUT_OAUTH_REFRESH_MS", "not-a-number");
++		expect(getAiTimeoutMs("oauthRefreshMs")).toBe(45_000);
++
++		resetTimeoutOverrides();
++		expect(getAiTimeoutMs("oauthRefreshMs")).toBe(15_000);
++	});
++
++	it("ignores invalid host overrides", () => {
++		configureTimeoutOverrides({ oauthRefreshMs: 0, openrouterModelsMs: 12_000 });
++		expect(getAiTimeoutMs("oauthRefreshMs")).toBe(15_000);
++		expect(getAiTimeoutMs("openrouterModelsMs")).toBe(12_000);
++	});
++
++	it("creates a timeout signal from the configured value", async () => {
++		configureTimeoutOverrides({ oauthRefreshMs: 30 });
++		const signal = timeoutSignal("oauthRefreshMs");
++		expect(signal.aborted).toBe(false);
++		await new Promise<void>((resolve) => {
++			signal.addEventListener("abort", () => resolve(), { once: true });
++		});
++		expect(signal.aborted).toBe(true);
++	});
++});
+diff --git a/packages/coding-agent/CHANGELOG.md b/packages/coding-agent/CHANGELOG.md
+index ae764681a7..6b693c5ebe 100644
+--- a/packages/coding-agent/CHANGELOG.md
++++ b/packages/coding-agent/CHANGELOG.md
+@@ -1,5 +1,11 @@
+ # Changelog
+ 
++## [Unreleased]
++
++### Added
++
++- Added the `timeouts` settings object and matching `PI_TIMEOUT_*` environment variables for per-operation timeouts, including startup model and credential resolution (`credentialCommandMs`, `modelOperationMs`), OAuth, model catalogs, MCP, llama.cpp, and helper commands. Defaults preserve the previous values; environment variables take precedence over `settings.json`. See [Timeouts](docs/settings.md#timeouts)
++
+ ## [1.11.0] - 2026-12-21
+ 
+ ### New Features
+diff --git a/packages/coding-agent/docs/environment-variables.md b/packages/coding-agent/docs/environment-variables.md
+index d3983c98d7..1a97276afb 100644
+--- a/packages/coding-agent/docs/environment-variables.md
++++ b/packages/coding-agent/docs/environment-variables.md
+@@ -86,6 +86,7 @@ These variables are read by Pi itself:
+ | `PI_SELF_UPDATE_COMMAND` | Command `pi update` runs to update Pi itself, split on whitespace, with `{packageName}`, `{version}`, and `{installSpec}` placeholders. Takes precedence over the `selfUpdateCommand` setting. See [Custom update command](cli.md#custom-update-command) |
+ | `PI_CODEMODE_MAX_WORKERS` | Maximum codemode workers alive at once across all sessions in the process; default `2`. Each worker's script may use up to 256 MB. Raise it when one process runs several sessions, such as in-process subagents. Further scripts wait for a free worker. See [Codemode](codemode.md) |
+ | `PI_CACHE_RETENTION` | Set to `long` for extended provider prompt caching where supported |
++| `PI_TIMEOUT_<NAME>` | Override a per-operation timeout in milliseconds. Each key of the `timeouts` setting has a matching variable, such as `PI_TIMEOUT_CREDENTIAL_COMMAND_MS` or `PI_TIMEOUT_MODEL_OPERATION_MS`, and takes precedence over `settings.json`. See [Timeouts](settings.md#timeouts) |
+ | `PI_SHARE_VIEWER_URL` | Override the base URL used by `/share` |
+ | `PI_RADIUS_GATEWAY` | Override the Radius gateway origin used by `/bug` uploads |
+ | `PI_CLEAR_ON_SHRINK` | Set to `1` to clear empty rows when rendered content shrinks; the `terminal.clearOnShrink` setting takes precedence. See [Settings](settings.md) |
+diff --git a/packages/coding-agent/docs/settings.md b/packages/coding-agent/docs/settings.md
+index 1458270e4e..06f181730c 100644
+--- a/packages/coding-agent/docs/settings.md
++++ b/packages/coding-agent/docs/settings.md
+@@ -139,6 +139,66 @@ See [Themes](themes.md) and [Terminal Setup](terminal-setup.md) for format and p
+ 
+ Keep `retry.provider.maxRetries` at `0` unless provider-level retries are required. Provider retries can delay Pi from handling quota and usage-limit errors itself.
+ 
++## Timeouts
++
++<a id="timeouts"></a>
++
++The `timeouts` object sets per-operation timeouts in milliseconds. Values must be positive integers and are clamped to Node's maximum timer delay (`2147483647`). For each key, `PI_TIMEOUT_<NAME>` (the key in upper snake case, for example `PI_TIMEOUT_CREDENTIAL_COMMAND_MS`) takes precedence over `settings.json`, which takes precedence over the default. Invalid environment values are ignored; invalid settings values are reported when Pi loads them. The top-level `httpIdleTimeoutMs` and `websocketConnectTimeoutMs` settings keep their own validation and defaults.
++
++| Setting | Environment variable | Default (ms) | Description |
++|---|---|---|---|
++| `timeouts.oauthRequestMs` | `PI_TIMEOUT_OAUTH_REQUEST_MS` | `30000` | OAuth token and device-flow HTTP requests. |
++| `timeouts.oauthCopilotRequestMs` | `PI_TIMEOUT_OAUTH_COPILOT_REQUEST_MS` | `5000` | GitHub Copilot OAuth requests and retry budgets. |
++| `timeouts.oauthDeviceCodeMs` | `PI_TIMEOUT_OAUTH_DEVICE_CODE_MS` | `900000` | How long a device-code sign-in stays valid. |
++| `timeouts.oauthGoogleCallbackMs` | `PI_TIMEOUT_OAUTH_GOOGLE_CALLBACK_MS` | `600000` | How long the Google AI Ultra browser sign-in waits for its callback. |
++| `timeouts.oauthOpenRouterCallbackMs` | `PI_TIMEOUT_OAUTH_OPEN_ROUTER_CALLBACK_MS` | `300000` | How long the OpenRouter browser sign-in waits for its callback. |
++| `timeouts.oauthRefreshMs` | `PI_TIMEOUT_OAUTH_REFRESH_MS` | `15000` | Refreshing an OAuth credential. |
++| `timeouts.openrouterModelsMs` | `PI_TIMEOUT_OPENROUTER_MODELS_MS` | `15000` | The OpenRouter user-model list request. |
++| `timeouts.mistralResponseHeadersMs` | `PI_TIMEOUT_MISTRAL_RESPONSE_HEADERS_MS` | `60000` | Fallback Mistral response-header timeout when no request timeout is set. |
++| `timeouts.codexWebsocketConnectMs` | `PI_TIMEOUT_CODEX_WEBSOCKET_CONNECT_MS` | `15000` | Default OpenAI Codex WebSocket connect timeout. |
++| `timeouts.credentialCommandMs` | `PI_TIMEOUT_CREDENTIAL_COMMAND_MS` | `10000` | `!command` values in `auth.json` and provider config. |
++| `timeouts.modelOperationMs` | `PI_TIMEOUT_MODEL_OPERATION_MS` | `15000` | Model runtime creation, credential resolution, and model catalog refreshes. |
++| `timeouts.modelCatalogDiscoveryMs` | `PI_TIMEOUT_MODEL_CATALOG_DISCOVERY_MS` | `5000` | Discovering a provider's catalog during model resolution. |
++| `timeouts.remoteCatalogAttemptMs` | `PI_TIMEOUT_REMOTE_CATALOG_ATTEMPT_MS` | `4000` | One pi.dev model catalog request attempt. |
++| `timeouts.httpFamilyAttemptMs` | `PI_TIMEOUT_HTTP_FAMILY_ATTEMPT_MS` | `2000` | Per-address connection attempt for happy-eyeballs selection. |
++| `timeouts.networkMs` | `PI_TIMEOUT_NETWORK_MS` | `10000` | Package-manager commands, tool metadata requests, and the version check. |
++| `timeouts.downloadMs` | `PI_TIMEOUT_DOWNLOAD_MS` | `120000` | Downloads of external tool binaries. |
++| `timeouts.mcpLoginMs` | `PI_TIMEOUT_MCP_LOGIN_MS` | `300000` | Default `pi mcp login` timeout. |
++| `timeouts.mcpRequestMs` | `PI_TIMEOUT_MCP_REQUEST_MS` | `60000` | MCP requests when a server sets no timeout. |
++| `timeouts.mcpRestartConnectMs` | `PI_TIMEOUT_MCP_RESTART_CONNECT_MS` | `10000` | Reconnecting to an MCP server after a restart. |
++| `timeouts.mcpStartupWaitMs` | `PI_TIMEOUT_MCP_STARTUP_WAIT_MS` | `10000` | How long the first prompt waits for MCP servers with direct tools. |
++| `timeouts.mcpOauthLockStaleMs` | `PI_TIMEOUT_MCP_OAUTH_LOCK_STALE_MS` | `20000` | Age after which an MCP OAuth refresh lock is stale. |
++| `timeouts.mcpOauthLockWaitMs` | `PI_TIMEOUT_MCP_OAUTH_LOCK_WAIT_MS` | `25000` | How long to wait for another process's MCP OAuth refresh lock. |
++| `timeouts.llamaRequestMs` | `PI_TIMEOUT_LLAMA_REQUEST_MS` | `15000` | llama.cpp and Hugging Face requests. |
++| `timeouts.terminalQueryMs` | `PI_TIMEOUT_TERMINAL_QUERY_MS` | `100` | Terminal color queries. |
++| `timeouts.terminalLostExitMs` | `PI_TIMEOUT_TERMINAL_LOST_EXIT_MS` | `5000` | How long session cleanup may run after the terminal is lost. |
++| `timeouts.inputDrainMs` | `PI_TIMEOUT_INPUT_DRAIN_MS` | `1000` | How long Pi drains pending terminal input before exiting. |
++| `timeouts.tmuxProbeMs` | `PI_TIMEOUT_TMUX_PROBE_MS` | `2000` | Probing tmux keyboard options. |
++| `timeouts.stdoutFlushMs` | `PI_TIMEOUT_STDOUT_FLUSH_MS` | `1000` | Flushing stdout before exit. |
++| `timeouts.clipboardCommandMs` | `PI_TIMEOUT_CLIPBOARD_COMMAND_MS` | `3000` | Default clipboard helper commands. |
++| `timeouts.clipboardListMs` | `PI_TIMEOUT_CLIPBOARD_LIST_MS` | `1000` | Listing clipboard formats. |
++| `timeouts.clipboardIoMs` | `PI_TIMEOUT_CLIPBOARD_IO_MS` | `5000` | Reading or writing the clipboard. |
++| `timeouts.shellProbeMs` | `PI_TIMEOUT_SHELL_PROBE_MS` | `5000` | Shell and executable probes. |
++| `timeouts.processKillWaitMs` | `PI_TIMEOUT_PROCESS_KILL_WAIT_MS` | `2000` | The Windows taskkill helper. |
++| `timeouts.codemodeWorkerWaitMs` | `PI_TIMEOUT_CODEMODE_WORKER_WAIT_MS` | `60000` | How long a codemode script waits for a free worker. |
++| `timeouts.codemodePendingWaitMs` | `PI_TIMEOUT_CODEMODE_PENDING_WAIT_MS` | `60000` | How long a codemode call waits for a pending tool namespace. |
++| `timeouts.execForceKillMs` | `PI_TIMEOUT_EXEC_FORCE_KILL_MS` | `5000` | Delay before SIGKILL after a terminated child does not exit. |
++| `timeouts.childStdioGraceMs` | `PI_TIMEOUT_CHILD_STDIO_GRACE_MS` | `100` | Idle grace period for child stdout/stderr pipes after exit. |
++| `timeouts.rpcStopWaitMs` | `PI_TIMEOUT_RPC_STOP_WAIT_MS` | `1000` | How long RPC client shutdown waits before killing the process. |
++| `timeouts.rpcRequestMs` | `PI_TIMEOUT_RPC_REQUEST_MS` | `30000` | Timeout for an RPC response. |
++| `timeouts.rpcWaitMs` | `PI_TIMEOUT_RPC_WAIT_MS` | `60000` | Default timeout for RPC client waits and event collection. |
++
++For example, to give slow credential commands more time on startup:
++
++```json
++{
++  "timeouts": {
++    "credentialCommandMs": 60000,
++    "modelOperationMs": 60000
++  }
++}
++```
++
+ ## Shell
+ 
+ | Setting | Type | Default | Description |
+diff --git a/packages/coding-agent/schemas/settings.schema.json b/packages/coding-agent/schemas/settings.schema.json
+index ef15f37974..3cb6491183 100644
+--- a/packages/coding-agent/schemas/settings.schema.json
++++ b/packages/coding-agent/schemas/settings.schema.json
+@@ -723,6 +723,291 @@
+       ],
+       "description": "WebSocket connect or open handshake timeout in milliseconds; 0 or \"disabled\" disables it."
+     },
++    "timeouts": {
++      "type": "object",
++      "properties": {
++        "oauthRequestMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for OAuth token and device-flow HTTP requests.",
++          "default": 30000
++        },
++        "oauthCopilotRequestMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for GitHub Copilot OAuth requests and retry budgets.",
++          "default": 5000
++        },
++        "oauthDeviceCodeMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "How long a device-code sign-in stays valid, in milliseconds.",
++          "default": 900000
++        },
++        "oauthGoogleCallbackMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "How long the Google AI Ultra browser sign-in waits for its callback, in milliseconds.",
++          "default": 600000
++        },
++        "oauthOpenRouterCallbackMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "How long the OpenRouter browser sign-in waits for its callback, in milliseconds.",
++          "default": 300000
++        },
++        "oauthRefreshMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for refreshing an OAuth credential.",
++          "default": 15000
++        },
++        "openrouterModelsMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for the OpenRouter user-model list request.",
++          "default": 15000
++        },
++        "mistralResponseHeadersMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Fallback timeout in milliseconds for Mistral response headers when no request timeout is set.",
++          "default": 60000
++        },
++        "codexWebsocketConnectMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Default OpenAI Codex WebSocket connect timeout in milliseconds.",
++          "default": 15000
++        },
++        "credentialCommandMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for `!command` values in auth.json and provider config.",
++          "default": 10000
++        },
++        "modelOperationMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for model runtime creation, credential resolution, and model catalog refreshes.",
++          "default": 15000
++        },
++        "modelCatalogDiscoveryMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for discovering a provider's model catalog during model resolution.",
++          "default": 5000
++        },
++        "remoteCatalogAttemptMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for one pi.dev model catalog request attempt.",
++          "default": 4000
++        },
++        "httpFamilyAttemptMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Per-address connection attempt timeout in milliseconds for happy-eyeballs selection.",
++          "default": 2000
++        },
++        "networkMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for package-manager commands, tool metadata requests, and the version check.",
++          "default": 10000
++        },
++        "downloadMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for downloading external tool binaries.",
++          "default": 120000
++        },
++        "mcpLoginMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Default timeout in milliseconds for `pi mcp login`.",
++          "default": 300000
++        },
++        "mcpRequestMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Default timeout in milliseconds for MCP requests when a server sets no timeout.",
++          "default": 60000
++        },
++        "mcpRestartConnectMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for reconnecting to an MCP server after a restart.",
++          "default": 10000
++        },
++        "mcpStartupWaitMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "How long in milliseconds the first prompt waits for MCP servers with direct tools.",
++          "default": 10000
++        },
++        "mcpOauthLockStaleMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Age in milliseconds after which an MCP OAuth refresh lock is treated as stale.",
++          "default": 20000
++        },
++        "mcpOauthLockWaitMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "How long in milliseconds to wait for another process's MCP OAuth refresh lock.",
++          "default": 25000
++        },
++        "llamaRequestMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for llama.cpp and Hugging Face requests.",
++          "default": 15000
++        },
++        "terminalQueryMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for terminal color queries.",
++          "default": 100
++        },
++        "terminalLostExitMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "How long in milliseconds session cleanup may run after the terminal is lost.",
++          "default": 5000
++        },
++        "inputDrainMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "How long in milliseconds Pi drains pending terminal input before exiting.",
++          "default": 1000
++        },
++        "tmuxProbeMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for probing tmux keyboard options.",
++          "default": 2000
++        },
++        "stdoutFlushMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for flushing stdout before exit.",
++          "default": 1000
++        },
++        "clipboardCommandMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Default timeout in milliseconds for clipboard helper commands.",
++          "default": 3000
++        },
++        "clipboardListMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for listing clipboard formats.",
++          "default": 1000
++        },
++        "clipboardIoMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for reading or writing the clipboard.",
++          "default": 5000
++        },
++        "shellProbeMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for shell and executable probes.",
++          "default": 5000
++        },
++        "processKillWaitMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for the Windows taskkill helper.",
++          "default": 2000
++        },
++        "codemodeWorkerWaitMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "How long a codemode script waits for a free worker, in milliseconds.",
++          "default": 60000
++        },
++        "codemodePendingWaitMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "How long a codemode call waits for a pending tool namespace, in milliseconds.",
++          "default": 60000
++        },
++        "execForceKillMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Delay in milliseconds before SIGKILL after a terminated child does not exit.",
++          "default": 5000
++        },
++        "childStdioGraceMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Idle grace period in milliseconds for child stdout/stderr pipes after exit.",
++          "default": 100
++        },
++        "rpcStopWaitMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "How long RPC client shutdown waits before killing the process, in milliseconds.",
++          "default": 1000
++        },
++        "rpcRequestMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Timeout in milliseconds for an RPC response.",
++          "default": 30000
++        },
++        "rpcWaitMs": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 2147483647,
++          "description": "Default timeout in milliseconds for RPC client waits and event collection.",
++          "default": 60000
++        }
++      }
++    },
+     "tuiMode": {
+       "anyOf": [
+         {
+diff --git a/packages/coding-agent/src/cli/auth-login.ts b/packages/coding-agent/src/cli/auth-login.ts
+index 3a36f16d4c..c7b74c0b75 100644
+--- a/packages/coding-agent/src/cli/auth-login.ts
++++ b/packages/coding-agent/src/cli/auth-login.ts
+@@ -5,6 +5,7 @@ import { CredentialSynchronizationError, type ModelRuntime } from "../core/model
+ import { findMatchingProviders } from "../core/provider-matching.ts";
+ import { RADIUS_PROVIDER_ID } from "../core/radius.ts";
+ import { planRadiusMcpServer } from "../core/radius-mcp.ts";
++import { createTimeoutSignal } from "../core/timeouts.ts";
+ import { addMcpServerConfig } from "../extensions/mcp/config.ts";
+ import { displayUrl, webUrl } from "../utils/web-url.ts";
+ 
+@@ -235,7 +236,7 @@ async function refreshProviderCatalog(
+ 	try {
+ 		const result = await modelRuntime.refresh({
+ 			providers: [provider.id],
+-			signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
++			signal: createTimeoutSignal("modelOperationMs", signal),
+ 		});
+ 		if (signal.aborted) {
+ 			cancelled();
+diff --git a/packages/coding-agent/src/core/exec.ts b/packages/coding-agent/src/core/exec.ts
+index 4d5d371f50..e2a74cd9ed 100644
+--- a/packages/coding-agent/src/core/exec.ts
++++ b/packages/coding-agent/src/core/exec.ts
+@@ -7,9 +7,9 @@ import { spawn } from "node:child_process";
+ import { constants as osConstants } from "node:os";
+ import { StringDecoder } from "node:string_decoder";
+ import { waitForChildProcess } from "../utils/child-process.ts";
++import { getTimeoutMs } from "./timeouts.ts";
+ 
+ const DEFAULT_EXEC_MAX_BUFFER = Math.min(256 * 1024 * 1024, bufferConstants.MAX_STRING_LENGTH);
+-const FORCE_KILL_DELAY_MS = 5000;
+ 
+ /**
+  * Options for executing shell commands.
+@@ -84,7 +84,7 @@ export async function execCommand(
+ 			if (proc.exitCode === null && proc.signalCode === null) {
+ 				proc.kill("SIGKILL");
+ 			}
+-		}, FORCE_KILL_DELAY_MS);
++		}, getTimeoutMs("execForceKillMs"));
+ 	};
+ 
+ 	if (options?.signal) {
+diff --git a/packages/coding-agent/src/core/http-dispatcher.ts b/packages/coding-agent/src/core/http-dispatcher.ts
+index 7b810b39da..877da92494 100644
+--- a/packages/coding-agent/src/core/http-dispatcher.ts
++++ b/packages/coding-agent/src/core/http-dispatcher.ts
+@@ -1,9 +1,9 @@
+ import { EventEmitter } from "node:events";
+ import * as undici from "undici";
++import { getTimeoutMs } from "./timeouts.ts";
+ 
+ export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000;
+ // Node's 250ms default can terminate valid connection attempts on high-latency routes.
+-const DEFAULT_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS = 2_000;
+ 
+ export const HTTP_IDLE_TIMEOUT_CHOICES = [
+ 	{ label: "30 sec", timeoutMs: 30_000 },
+@@ -90,7 +90,7 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
+ 			proxyTunnel: true,
+ 			bodyTimeout: normalizedTimeoutMs,
+ 			connect: {
+-				autoSelectFamilyAttemptTimeout: DEFAULT_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS,
++				autoSelectFamilyAttemptTimeout: getTimeoutMs("httpFamilyAttemptMs"),
+ 			},
+ 			headersTimeout: normalizedTimeoutMs,
+ 			clientFactory: createUndiciClient,
+diff --git a/packages/coding-agent/src/core/model-resolver.ts b/packages/coding-agent/src/core/model-resolver.ts
+index 91c1920725..b828312c36 100644
+--- a/packages/coding-agent/src/core/model-resolver.ts
++++ b/packages/coding-agent/src/core/model-resolver.ts
+@@ -14,6 +14,7 @@ import { minimatch } from "minimatch";
+ import { isValidThinkingLevel } from "../cli/args.ts";
+ import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
+ import type { ModelRuntime } from "./model-runtime.ts";
++import { createTimeoutSignal } from "./timeouts.ts";
+ 
+ /** Default chat model IDs for providers with built-in chat models. */
+ export const defaultModelPerProvider: Partial<Record<KnownProvider, string>> = {
+@@ -605,7 +606,7 @@ export async function findInitialModel(options: {
+ 		const name = pending.get(id);
+ 		if (name === undefined || signal?.aborted) return;
+ 		pending.delete(id);
+-		signal ??= AbortSignal.timeout(5000);
++		signal ??= createTimeoutSignal("modelCatalogDiscoveryMs");
+ 		const { aborted, errors } = await modelRuntime.refresh({ providers: [id], signal });
+ 		if (aborted) warnings.push(`The ${name} model catalog refresh timed out.`);
+ 		else if (errors.has(id)) warnings.push(`Could not refresh the ${name} model catalog.`);
+diff --git a/packages/coding-agent/src/core/package-manager.ts b/packages/coding-agent/src/core/package-manager.ts
+index ae7c749af7..6412c5646d 100644
+--- a/packages/coding-agent/src/core/package-manager.ts
++++ b/packages/coding-agent/src/core/package-manager.ts
+@@ -55,8 +55,7 @@ import { isStdoutTakenOver } from "./output-guard.ts";
+ import { type PiManifest, readPiManifest } from "./pi-manifest.ts";
+ import type { PackageSource, SettingsManager } from "./settings-manager.ts";
+ import { BUILTIN_PATH_PREFIX, getResourcePathKey } from "./source-info.ts";
+-
+-const NETWORK_TIMEOUT_MS = 10000;
++import { getTimeoutMs } from "./timeouts.ts";
+ 
+ /** End of a captured command's output kept for its error message. */
+ const CAPTURED_OUTPUT_TAIL_CHARS = 8000;
+@@ -1324,7 +1323,7 @@ export class DefaultPackageManager implements PackageManager {
+ 		try {
+ 			const head = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
+ 				cwd: targetDir,
+-				timeoutMs: NETWORK_TIMEOUT_MS,
++				timeoutMs: getTimeoutMs("networkMs"),
+ 			});
+ 			return head.trim() || undefined;
+ 		} catch {
+@@ -1758,7 +1757,7 @@ export class DefaultPackageManager implements PackageManager {
+ 		const stdout = await this.runCommandCapture(
+ 			npmCommand.command,
+ 			[...npmCommand.args, "view", packageSpec, "version", "--json"],
+-			{ cwd: this.cwd, timeoutMs: NETWORK_TIMEOUT_MS },
++			{ cwd: this.cwd, timeoutMs: getTimeoutMs("networkMs") },
+ 		);
+ 		const raw = stdout.trim();
+ 		if (!raw) throw new Error("Empty response from npm view");
+@@ -1782,7 +1781,7 @@ export class DefaultPackageManager implements PackageManager {
+ 		try {
+ 			const localHead = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
+ 				cwd: installedPath,
+-				timeoutMs: NETWORK_TIMEOUT_MS,
++				timeoutMs: getTimeoutMs("networkMs"),
+ 			});
+ 			const remoteHead = await this.getRemoteGitHead(installedPath);
+ 			return localHead.trim() !== remoteHead.trim();
+@@ -1815,7 +1814,7 @@ export class DefaultPackageManager implements PackageManager {
+ 		try {
+ 			const upstream = await this.runCommandCapture("git", ["rev-parse", "--abbrev-ref", "@{upstream}"], {
+ 				cwd: installedPath,
+-				timeoutMs: NETWORK_TIMEOUT_MS,
++				timeoutMs: getTimeoutMs("networkMs"),
+ 			});
+ 			const trimmedUpstream = upstream.trim();
+ 			if (!trimmedUpstream.startsWith("origin/")) {
+@@ -1827,7 +1826,7 @@ export class DefaultPackageManager implements PackageManager {
+ 			}
+ 			const head = await this.runCommandCapture("git", ["rev-parse", "@{upstream}"], {
+ 				cwd: installedPath,
+-				timeoutMs: NETWORK_TIMEOUT_MS,
++				timeoutMs: getTimeoutMs("networkMs"),
+ 			});
+ 			return {
+ 				ref: "@{upstream}",
+@@ -1844,11 +1843,11 @@ export class DefaultPackageManager implements PackageManager {
+ 			await this.runCommand("git", ["remote", "set-head", "origin", "-a"], { cwd: installedPath }).catch(() => {});
+ 			const head = await this.runCommandCapture("git", ["rev-parse", "origin/HEAD"], {
+ 				cwd: installedPath,
+-				timeoutMs: NETWORK_TIMEOUT_MS,
++				timeoutMs: getTimeoutMs("networkMs"),
+ 			});
+ 			const originHeadRef = await this.runCommandCapture("git", ["symbolic-ref", "refs/remotes/origin/HEAD"], {
+ 				cwd: installedPath,
+-				timeoutMs: NETWORK_TIMEOUT_MS,
++				timeoutMs: getTimeoutMs("networkMs"),
+ 			}).catch(() => "");
+ 			const branch = originHeadRef.trim().replace(/^refs\/remotes\/origin\//, "");
+ 			if (branch) {
+@@ -1876,7 +1875,7 @@ export class DefaultPackageManager implements PackageManager {
+ 		try {
+ 			const upstream = await this.runCommandCapture("git", ["rev-parse", "--abbrev-ref", "@{upstream}"], {
+ 				cwd: installedPath,
+-				timeoutMs: NETWORK_TIMEOUT_MS,
++				timeoutMs: getTimeoutMs("networkMs"),
+ 			});
+ 			const trimmed = upstream.trim();
+ 			if (!trimmed.startsWith("origin/")) {
+@@ -1892,7 +1891,7 @@ export class DefaultPackageManager implements PackageManager {
+ 	private runGitRemoteCommand(installedPath: string, args: string[]): Promise<string> {
+ 		return this.runCommandCapture("git", args, {
+ 			cwd: installedPath,
+-			timeoutMs: NETWORK_TIMEOUT_MS,
++			timeoutMs: getTimeoutMs("networkMs"),
+ 		});
+ 	}
+ 
+@@ -2219,12 +2218,12 @@ export class DefaultPackageManager implements PackageManager {
+ 
+ 		const localHead = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
+ 			cwd: targetDir,
+-			timeoutMs: NETWORK_TIMEOUT_MS,
++			timeoutMs: getTimeoutMs("networkMs"),
+ 		});
+ 		const commitRef = `${ref}^{commit}`;
+ 		const targetHead = await this.runCommandCapture("git", ["rev-parse", commitRef], {
+ 			cwd: targetDir,
+-			timeoutMs: NETWORK_TIMEOUT_MS,
++			timeoutMs: getTimeoutMs("networkMs"),
+ 		});
+ 		const markerPath = this.getGitUpdateMarkerPath(targetDir);
+ 		if (localHead.trim() === targetHead.trim()) {
+@@ -2251,7 +2250,7 @@ export class DefaultPackageManager implements PackageManager {
+ 			if (source.ref && /^[0-9a-f]{7,64}$/i.test(source.ref)) {
+ 				const head = await this.runCommandCapture("git", ["rev-parse", "HEAD"], {
+ 					cwd: installedPath,
+-					timeoutMs: NETWORK_TIMEOUT_MS,
++					timeoutMs: getTimeoutMs("networkMs"),
+ 				});
+ 				if (head.trim().toLowerCase().startsWith(source.ref.toLowerCase())) {
+ 					return;
+diff --git a/packages/coding-agent/src/core/remote-catalog-provider.ts b/packages/coding-agent/src/core/remote-catalog-provider.ts
+index 3b3fb5c5e9..abc8f5beb1 100644
+--- a/packages/coding-agent/src/core/remote-catalog-provider.ts
++++ b/packages/coding-agent/src/core/remote-catalog-provider.ts
+@@ -10,9 +10,9 @@ import {
+ import { VERSION } from "../config.ts";
+ import { fetchWithRetry } from "../utils/management-http.ts";
+ import { getPiUserAgent } from "../utils/pi-user-agent.ts";
++import { getTimeoutMs } from "./timeouts.ts";
+ 
+ const DEFAULT_CATALOG_BASE_URL = "https://pi.dev";
+-const REMOTE_CATALOG_ATTEMPT_TIMEOUT_MS = 4_000;
+ export const REMOTE_CATALOG_REFRESH_INTERVAL_MS = 4 * 60 * 60 * 1000;
+ /**
+  * Model types this client can consume. Sent as `?types=` so the catalog server
+@@ -97,7 +97,7 @@ function requestCatalog(
+ 			},
+ 			signal,
+ 		},
+-		{ attemptTimeoutMs: REMOTE_CATALOG_ATTEMPT_TIMEOUT_MS },
++		{ attemptTimeoutMs: getTimeoutMs("remoteCatalogAttemptMs") },
+ 	);
+ }
+ 
+diff --git a/packages/coding-agent/src/core/resolve-config-value.ts b/packages/coding-agent/src/core/resolve-config-value.ts
+index 7c2e54954c..68a13ccfed 100644
+--- a/packages/coding-agent/src/core/resolve-config-value.ts
++++ b/packages/coding-agent/src/core/resolve-config-value.ts
+@@ -5,6 +5,7 @@
+ 
+ import { execSync, spawnSync } from "child_process";
+ import { getShellConfig, SHELL_COMMAND_ENV_VAR } from "../utils/shell.ts";
++import { getTimeoutMs } from "./timeouts.ts";
+ 
+ // Cache for shell command results (persists for process lifetime)
+ const commandResultCache = new Map<string, string | undefined>();
+@@ -159,7 +160,7 @@ function executeWithConfiguredShell(command: string): { executed: boolean; value
+ 			encoding: "utf-8",
+ 			env: transport === "env" ? { ...process.env, [SHELL_COMMAND_ENV_VAR]: command } : undefined,
+ 			input: commandFromStdin ? command : undefined,
+-			timeout: 10000,
++			timeout: getTimeoutMs("credentialCommandMs"),
+ 			stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "ignore"],
+ 			shell: false,
+ 			windowsHide: true,
+@@ -188,7 +189,7 @@ function executeWithDefaultShell(command: string): string | undefined {
+ 	try {
+ 		const output = execSync(command, {
+ 			encoding: "utf-8",
+-			timeout: 10000,
++			timeout: getTimeoutMs("credentialCommandMs"),
+ 			stdio: ["ignore", "pipe", "ignore"],
+ 		});
+ 		return output.trim() || undefined;
+diff --git a/packages/coding-agent/src/core/settings-manager.ts b/packages/coding-agent/src/core/settings-manager.ts
+index e91adfbb05..1857e40c60 100644
+--- a/packages/coding-agent/src/core/settings-manager.ts
++++ b/packages/coding-agent/src/core/settings-manager.ts
+@@ -26,6 +26,7 @@ import type {
+ 	TuiMode,
+ 	WarningSettings,
+ } from "./settings-schema.ts";
++import { parseTimeoutSettings, type TimeoutName } from "./timeouts.ts";
+ 
+ export type {
+ 	BranchSummarySettings,
+@@ -989,6 +990,10 @@ export class SettingsManager {
+ 		return parseTimeoutSetting(this.settings.websocketConnectTimeoutMs, "websocketConnectTimeoutMs");
+ 	}
+ 
++	getTimeoutSettings(): Partial<Record<TimeoutName, number>> {
++		return parseTimeoutSettings(this.settings.timeouts);
++	}
++
+ 	getHideThinkingBlock(): boolean {
+ 		return this.settings.hideThinkingBlock ?? SETTINGS_DEFAULTS.hideThinkingBlock;
+ 	}
+diff --git a/packages/coding-agent/src/core/settings-schema.ts b/packages/coding-agent/src/core/settings-schema.ts
+index 4929b270ab..c7f6e25a71 100644
+--- a/packages/coding-agent/src/core/settings-schema.ts
++++ b/packages/coding-agent/src/core/settings-schema.ts
+@@ -1,6 +1,7 @@
+ import { type Static, type TSchemaOptions, Type } from "typebox";
+ import { ModelThinkingLevelSchema } from "./pi-ai-schemas.ts";
+ import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
++import { MAX_TIMEOUT_MS, TIMEOUT_DEFAULTS, TIMEOUT_DESCRIPTIONS } from "./timeouts.ts";
+ 
+ function nonNegativeSafeInteger(options: { default?: number } = {}) {
+ 	return Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, ...options });
+@@ -10,6 +11,17 @@ function timeoutSetting(options?: TSchemaOptions) {
+ 	return Type.Union([Type.Number({ minimum: 0 }), Type.Literal("disabled")], options);
+ }
+ 
++function positiveTimeoutSetting(key: keyof typeof TIMEOUT_DEFAULTS) {
++	return Type.Optional(
++		Type.Integer({
++			minimum: 1,
++			maximum: MAX_TIMEOUT_MS,
++			description: TIMEOUT_DESCRIPTIONS[key],
++			default: TIMEOUT_DEFAULTS[key],
++		}),
++	);
++}
++
+ const CompactionModelOverrideSchema = Type.Object({
+ 	reserveTokens: Type.Optional(nonNegativeSafeInteger()),
+ 	keepRecentTokens: Type.Optional(nonNegativeSafeInteger()),
+@@ -231,6 +243,49 @@ const SkillsInputSchema = Type.Union(
+ 	{ description: "Local skill file paths or directories." },
+ );
+ 
++const TimeoutSettingsSchema = Type.Object({
++	oauthRequestMs: positiveTimeoutSetting("oauthRequestMs"),
++	oauthCopilotRequestMs: positiveTimeoutSetting("oauthCopilotRequestMs"),
++	oauthDeviceCodeMs: positiveTimeoutSetting("oauthDeviceCodeMs"),
++	oauthGoogleCallbackMs: positiveTimeoutSetting("oauthGoogleCallbackMs"),
++	oauthOpenRouterCallbackMs: positiveTimeoutSetting("oauthOpenRouterCallbackMs"),
++	oauthRefreshMs: positiveTimeoutSetting("oauthRefreshMs"),
++	openrouterModelsMs: positiveTimeoutSetting("openrouterModelsMs"),
++	mistralResponseHeadersMs: positiveTimeoutSetting("mistralResponseHeadersMs"),
++	codexWebsocketConnectMs: positiveTimeoutSetting("codexWebsocketConnectMs"),
++	credentialCommandMs: positiveTimeoutSetting("credentialCommandMs"),
++	modelOperationMs: positiveTimeoutSetting("modelOperationMs"),
++	modelCatalogDiscoveryMs: positiveTimeoutSetting("modelCatalogDiscoveryMs"),
++	remoteCatalogAttemptMs: positiveTimeoutSetting("remoteCatalogAttemptMs"),
++	httpFamilyAttemptMs: positiveTimeoutSetting("httpFamilyAttemptMs"),
++	networkMs: positiveTimeoutSetting("networkMs"),
++	downloadMs: positiveTimeoutSetting("downloadMs"),
++	mcpLoginMs: positiveTimeoutSetting("mcpLoginMs"),
++	mcpRequestMs: positiveTimeoutSetting("mcpRequestMs"),
++	mcpRestartConnectMs: positiveTimeoutSetting("mcpRestartConnectMs"),
++	mcpStartupWaitMs: positiveTimeoutSetting("mcpStartupWaitMs"),
++	mcpOauthLockStaleMs: positiveTimeoutSetting("mcpOauthLockStaleMs"),
++	mcpOauthLockWaitMs: positiveTimeoutSetting("mcpOauthLockWaitMs"),
++	llamaRequestMs: positiveTimeoutSetting("llamaRequestMs"),
++	terminalQueryMs: positiveTimeoutSetting("terminalQueryMs"),
++	terminalLostExitMs: positiveTimeoutSetting("terminalLostExitMs"),
++	inputDrainMs: positiveTimeoutSetting("inputDrainMs"),
++	tmuxProbeMs: positiveTimeoutSetting("tmuxProbeMs"),
++	stdoutFlushMs: positiveTimeoutSetting("stdoutFlushMs"),
++	clipboardCommandMs: positiveTimeoutSetting("clipboardCommandMs"),
++	clipboardListMs: positiveTimeoutSetting("clipboardListMs"),
++	clipboardIoMs: positiveTimeoutSetting("clipboardIoMs"),
++	shellProbeMs: positiveTimeoutSetting("shellProbeMs"),
++	processKillWaitMs: positiveTimeoutSetting("processKillWaitMs"),
++	codemodeWorkerWaitMs: positiveTimeoutSetting("codemodeWorkerWaitMs"),
++	codemodePendingWaitMs: positiveTimeoutSetting("codemodePendingWaitMs"),
++	execForceKillMs: positiveTimeoutSetting("execForceKillMs"),
++	childStdioGraceMs: positiveTimeoutSetting("childStdioGraceMs"),
++	rpcStopWaitMs: positiveTimeoutSetting("rpcStopWaitMs"),
++	rpcRequestMs: positiveTimeoutSetting("rpcRequestMs"),
++	rpcWaitMs: positiveTimeoutSetting("rpcWaitMs"),
++});
++
+ export const SettingsSchema = Type.Object(
+ 	{
+ 		$schema: Type.Optional(Type.String({ description: "JSON Schema reference." })),
+@@ -443,6 +498,7 @@ export const SettingsSchema = Type.Object(
+ 				description: 'WebSocket connect or open handshake timeout in milliseconds; 0 or "disabled" disables it.',
+ 			}),
+ 		),
++		timeouts: Type.Optional(TimeoutSettingsSchema),
+ 		tuiMode: Type.Optional(
+ 			Type.Union([Type.Literal("regular"), Type.Literal("fullscreen")], {
+ 				default: SETTINGS_DEFAULTS.tuiMode,
+@@ -498,6 +554,7 @@ export interface CompactionSettings extends Static<typeof CompactionSettingsSche
+ export interface BranchSummarySettings extends Static<typeof BranchSummarySettingsSchema> {}
+ export interface ProviderRetrySettings extends Static<typeof ProviderRetrySettingsSchema> {}
+ export interface RetrySettings extends Omit<Static<typeof RetrySettingsSchema>, "maxDelayMs"> {}
++export interface TimeoutSettings extends Static<typeof TimeoutSettingsSchema> {}
+ export interface TerminalSettings extends Static<typeof TerminalSettingsSchema> {}
+ export interface ImageSettings extends Static<typeof ImageSettingsSchema> {}
+ export interface ThinkingBudgetsSettings extends Static<typeof ThinkingBudgetsSettingsSchema> {}
+diff --git a/packages/coding-agent/src/core/timeouts.ts b/packages/coding-agent/src/core/timeouts.ts
+new file mode 100644
+index 0000000000..0fd6a18b1a
+--- /dev/null
++++ b/packages/coding-agent/src/core/timeouts.ts
+@@ -0,0 +1,142 @@
++/**
++ * Named timeouts for the coding agent, plus the bridge to pi-ai's timeout
++ * configuration. A timeout resolves from the `PI_TIMEOUT_<NAME>` environment
++ * variable, then the matching key in the `timeouts` settings object, then its
++ * built-in default.
++ */
++
++import {
++	AI_TIMEOUT_DEFAULTS,
++	type AiTimeoutName,
++	configureTimeoutOverrides,
++	getAiTimeoutMs,
++	MAX_TIMEOUT_MS,
++	parseTimeoutMs,
++	resolveTimeoutMs,
++	timeoutEnvVarName,
++} from "@earendil-works/pi-ai/utils/timeouts";
++
++export const CODING_AGENT_TIMEOUT_DEFAULTS = {
++	credentialCommandMs: 10_000,
++	modelOperationMs: 15_000,
++	modelCatalogDiscoveryMs: 5_000,
++	remoteCatalogAttemptMs: 4_000,
++	httpFamilyAttemptMs: 2_000,
++	networkMs: 10_000,
++	downloadMs: 120_000,
++	mcpLoginMs: 300_000,
++	mcpRequestMs: 60_000,
++	mcpRestartConnectMs: 10_000,
++	mcpStartupWaitMs: 10_000,
++	mcpOauthLockStaleMs: 20_000,
++	mcpOauthLockWaitMs: 25_000,
++	llamaRequestMs: 15_000,
++	terminalQueryMs: 100,
++	terminalLostExitMs: 5_000,
++	inputDrainMs: 1_000,
++	tmuxProbeMs: 2_000,
++	stdoutFlushMs: 1_000,
++	clipboardCommandMs: 3_000,
++	clipboardListMs: 1_000,
++	clipboardIoMs: 5_000,
++	shellProbeMs: 5_000,
++	processKillWaitMs: 2_000,
++	codemodeWorkerWaitMs: 60_000,
++	codemodePendingWaitMs: 60_000,
++	execForceKillMs: 5_000,
++	childStdioGraceMs: 100,
++	rpcStopWaitMs: 1_000,
++	rpcRequestMs: 30_000,
++	rpcWaitMs: 60_000,
++} as const;
++
++export const TIMEOUT_DEFAULTS = {
++	...AI_TIMEOUT_DEFAULTS,
++	...CODING_AGENT_TIMEOUT_DEFAULTS,
++} as const;
++
++export type TimeoutName = keyof typeof TIMEOUT_DEFAULTS;
++
++export const TIMEOUT_DESCRIPTIONS: Record<TimeoutName, string> = {
++	oauthRequestMs: "Timeout in milliseconds for OAuth token and device-flow HTTP requests.",
++	oauthCopilotRequestMs: "Timeout in milliseconds for GitHub Copilot OAuth requests and retry budgets.",
++	oauthDeviceCodeMs: "How long a device-code sign-in stays valid, in milliseconds.",
++	oauthGoogleCallbackMs: "How long the Google AI Ultra browser sign-in waits for its callback, in milliseconds.",
++	oauthOpenRouterCallbackMs: "How long the OpenRouter browser sign-in waits for its callback, in milliseconds.",
++	oauthRefreshMs: "Timeout in milliseconds for refreshing an OAuth credential.",
++	openrouterModelsMs: "Timeout in milliseconds for the OpenRouter user-model list request.",
++	mistralResponseHeadersMs:
++		"Fallback timeout in milliseconds for Mistral response headers when no request timeout is set.",
++	codexWebsocketConnectMs: "Default OpenAI Codex WebSocket connect timeout in milliseconds.",
++	credentialCommandMs: "Timeout in milliseconds for `!command` values in auth.json and provider config.",
++	modelOperationMs:
++		"Timeout in milliseconds for model runtime creation, credential resolution, and model catalog refreshes.",
++	modelCatalogDiscoveryMs:
++		"Timeout in milliseconds for discovering a provider's model catalog during model resolution.",
++	remoteCatalogAttemptMs: "Timeout in milliseconds for one pi.dev model catalog request attempt.",
++	httpFamilyAttemptMs: "Per-address connection attempt timeout in milliseconds for happy-eyeballs selection.",
++	networkMs: "Timeout in milliseconds for package-manager commands, tool metadata requests, and the version check.",
++	downloadMs: "Timeout in milliseconds for downloading external tool binaries.",
++	mcpLoginMs: "Default timeout in milliseconds for `pi mcp login`.",
++	mcpRequestMs: "Default timeout in milliseconds for MCP requests when a server sets no timeout.",
++	mcpRestartConnectMs: "Timeout in milliseconds for reconnecting to an MCP server after a restart.",
++	mcpStartupWaitMs: "How long in milliseconds the first prompt waits for MCP servers with direct tools.",
++	mcpOauthLockStaleMs: "Age in milliseconds after which an MCP OAuth refresh lock is treated as stale.",
++	mcpOauthLockWaitMs: "How long in milliseconds to wait for another process's MCP OAuth refresh lock.",
++	llamaRequestMs: "Timeout in milliseconds for llama.cpp and Hugging Face requests.",
++	terminalQueryMs: "Timeout in milliseconds for terminal color queries.",
++	terminalLostExitMs: "How long in milliseconds session cleanup may run after the terminal is lost.",
++	inputDrainMs: "How long in milliseconds Pi drains pending terminal input before exiting.",
++	tmuxProbeMs: "Timeout in milliseconds for probing tmux keyboard options.",
++	stdoutFlushMs: "Timeout in milliseconds for flushing stdout before exit.",
++	clipboardCommandMs: "Default timeout in milliseconds for clipboard helper commands.",
++	clipboardListMs: "Timeout in milliseconds for listing clipboard formats.",
++	clipboardIoMs: "Timeout in milliseconds for reading or writing the clipboard.",
++	shellProbeMs: "Timeout in milliseconds for shell and executable probes.",
++	processKillWaitMs: "Timeout in milliseconds for the Windows taskkill helper.",
++	codemodeWorkerWaitMs: "How long a codemode script waits for a free worker, in milliseconds.",
++	codemodePendingWaitMs: "How long a codemode call waits for a pending tool namespace, in milliseconds.",
++	execForceKillMs: "Delay in milliseconds before SIGKILL after a terminated child does not exit.",
++	childStdioGraceMs: "Idle grace period in milliseconds for child stdout/stderr pipes after exit.",
++	rpcStopWaitMs: "How long RPC client shutdown waits before killing the process, in milliseconds.",
++	rpcRequestMs: "Timeout in milliseconds for an RPC response.",
++	rpcWaitMs: "Default timeout in milliseconds for RPC client waits and event collection.",
++};
++
++export function getTimeoutMs(name: TimeoutName): number {
++	return resolveTimeoutMs(name, TIMEOUT_DEFAULTS[name]);
++}
++
++export function createTimeoutSignal(name: TimeoutName, signal?: AbortSignal): AbortSignal {
++	const timeout = AbortSignal.timeout(getTimeoutMs(name));
++	return signal ? AbortSignal.any([signal, timeout]) : timeout;
++}
++
++/** Apply the settings manager's `timeouts` object to the process-wide timeout configuration. */
++export function applySettingsTimeouts(settingsManager: {
++	getTimeoutSettings(): Partial<Record<TimeoutName, number>>;
++}): void {
++	configureTimeoutOverrides(settingsManager.getTimeoutSettings());
++}
++
++/** Validate a settings `timeouts` object. Unknown keys are ignored for forward compatibility. */
++export function parseTimeoutSettings(value: unknown): Partial<Record<TimeoutName, number>> {
++	if (value === undefined) return {};
++	if (typeof value !== "object" || value === null || Array.isArray(value)) {
++		throw new Error("Invalid timeouts setting: expected an object");
++	}
++	const result: Partial<Record<TimeoutName, number>> = {};
++	for (const [key, raw] of Object.entries(value)) {
++		if (!(key in TIMEOUT_DEFAULTS)) continue;
++		if (raw === undefined) continue;
++		const parsed = parseTimeoutMs(raw);
++		if (parsed === undefined) {
++			throw new Error(`Invalid timeouts.${key} setting: ${String(raw)}`);
++		}
++		result[key as TimeoutName] = parsed;
++	}
++	return result;
++}
++
++export type { AiTimeoutName };
++export { getAiTimeoutMs, MAX_TIMEOUT_MS, timeoutEnvVarName };
+diff --git a/packages/coding-agent/src/extensions/codemode/execute.ts b/packages/coding-agent/src/extensions/codemode/execute.ts
+index d2d2c186c0..43aae11e4d 100644
+--- a/packages/coding-agent/src/extensions/codemode/execute.ts
++++ b/packages/coding-agent/src/extensions/codemode/execute.ts
+@@ -36,6 +36,7 @@ import {
+ import { getCodemodeWorkerSpecifier, getQuickJSWasmPath } from "../../config.ts";
+ import type { ExtensionToolContext, PendingNamespace, ToolNamespace } from "../../core/extensions/types.ts";
+ import type { SessionEntry } from "../../core/session-manager.ts";
++import { getTimeoutMs } from "../../core/timeouts.ts";
+ import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
+ import { combineUsage } from "../../core/usage-totals.ts";
+ import { raceWithAbortSignal } from "../../utils/abort.ts";
+@@ -71,11 +72,6 @@ function maxCodemodeWorkers(): number {
+ 	const value = Number(process.env.PI_CODEMODE_MAX_WORKERS);
+ 	return Number.isInteger(value) && value > 0 ? value : DEFAULT_MAX_CODEMODE_WORKERS;
+ }
+-/**
+- * How long a script waits for a free worker before failing. Bounds the wait when every worker is
+- * held by a script that waits on another script, for example an in-process subagent that uses codemode.
+- */
+-const CODEMODE_WORKER_WAIT_MS = 60_000;
+ let activeCodemodeWorkers = 0;
+ /** Scripts waiting for a worker, in arrival order. */
+ const codemodeWorkerWaiters: (() => void)[] = [];
+@@ -603,8 +599,9 @@ export async function executeCodemode(
+ 
+ 	// The wait for a worker counts toward the script's deadline.
+ 	const deadline = sourceOptions.timeoutMs ?? Number.POSITIVE_INFINITY;
++	const workerWaitMs = getTimeoutMs("codemodeWorkerWaitMs");
+ 	const waitStartedAt = performance.now();
+-	const admission = await reserveCodemodeWorker(signal, Math.min(deadline, CODEMODE_WORKER_WAIT_MS));
++	const admission = await reserveCodemodeWorker(signal, Math.min(deadline, workerWaitMs));
+ 	const waitedMs = performance.now() - waitStartedAt;
+ 	if (admission !== "reserved") {
+ 		const waited = ((performance.now() - startedAt) / 1000).toFixed(1);
+@@ -612,9 +609,9 @@ export async function executeCodemode(
+ 		const error =
+ 			admission === "aborted"
+ 				? `Script aborted: ${reason instanceof Error ? reason.message : "Execution aborted"}`
+-				: deadline <= CODEMODE_WORKER_WAIT_MS
++				: deadline <= workerWaitMs
+ 					? `Script timed out: Execution timed out after ${deadline} ms while waiting for a free codemode worker`
+-					: `No codemode worker became free within ${CODEMODE_WORKER_WAIT_MS / 1000} seconds. All ${maxCodemodeWorkers()} workers, shared by every session in this process, are held by other scripts. Retry after they finish.`;
++					: `No codemode worker became free within ${workerWaitMs / 1000} seconds. All ${maxCodemodeWorkers()} workers, shared by every session in this process, are held by other scripts. Retry after they finish.`;
+ 		return {
+ 			content: [
+ 				{ type: "text", text: `Script failed\nWall time ${waited} seconds\nOutput:\n` },
+@@ -727,9 +724,6 @@ interface NestedRows {
+ 	fail(row: NestedRow, error: unknown, signal: AbortSignal): void;
+ }
+ 
+-/** How long a call, or a lookup, waits for a pending namespace's tools. */
+-const PENDING_WAIT_MS = 60_000;
+-
+ /** Tools a missing tool's error lists of its namespace. */
+ const MISSING_TOOL_LIST = 10;
+ 
+@@ -814,14 +808,14 @@ function createPendingCalls(
+ 	};
+ }
+ 
+-/** Waits until each of `entries` stopped being pending, `PENDING_WAIT_MS` at most. Rejects when `signal` aborts. */
++/** Waits until each of `entries` stopped being pending, up to `codemodePendingWaitMs`. Rejects when `signal` aborts. */
+ async function waitForPending(entries: readonly PendingNamespace[], signal: AbortSignal): Promise<void> {
+ 	if (entries.length === 0) return;
+ 	let timer: NodeJS.Timeout | undefined;
+ 	const capped = Promise.race([
+ 		Promise.allSettled(entries.map((entry) => entry.ready)),
+ 		new Promise<void>((resolve) => {
+-			timer = setTimeout(resolve, PENDING_WAIT_MS);
++			timer = setTimeout(resolve, getTimeoutMs("codemodePendingWaitMs"));
+ 		}),
+ 	]);
+ 	try {
+diff --git a/packages/coding-agent/src/extensions/llama/client.ts b/packages/coding-agent/src/extensions/llama/client.ts
+index a5f49c93a5..dbf688792f 100644
+--- a/packages/coding-agent/src/extensions/llama/client.ts
++++ b/packages/coding-agent/src/extensions/llama/client.ts
+@@ -1,4 +1,5 @@
+ import { SseDecoder } from "@earendil-works/pi-ai/utils/sse";
++import { createTimeoutSignal } from "../../core/timeouts.ts";
+ 
+ export type LlamaModelStatus = "unloaded" | "loading" | "loaded" | "downloading" | "sleeping";
+ 
+@@ -202,8 +203,7 @@ export class LlamaClient {
+ 		const headers = new Headers(init.headers);
+ 		if (init.body !== undefined) headers.set("Content-Type", "application/json");
+ 		if (this.apiKey) headers.set("Authorization", `Bearer ${this.apiKey}`);
+-		const timeout = AbortSignal.timeout(15_000);
+-		const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
++		const signal = createTimeoutSignal("llamaRequestMs", init.signal ?? undefined);
+ 		const response = await this.fetchServer(path, { ...init, headers, signal });
+ 		let payload: unknown;
+ 		try {
+diff --git a/packages/coding-agent/src/extensions/llama/huggingface.ts b/packages/coding-agent/src/extensions/llama/huggingface.ts
+index cbeacab540..32e189cdf5 100644
+--- a/packages/coding-agent/src/extensions/llama/huggingface.ts
++++ b/packages/coding-agent/src/extensions/llama/huggingface.ts
+@@ -1,6 +1,7 @@
+ import { readFile } from "node:fs/promises";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
++import { createTimeoutSignal } from "../../core/timeouts.ts";
+ 
+ const DEFAULT_HUGGING_FACE_URL = "https://huggingface.co";
+ const QUANTIZATION_PATTERN =
+@@ -72,10 +73,9 @@ export class HuggingFaceClient {
+ 	private async request(path: string, signal?: AbortSignal): Promise<unknown> {
+ 		const headers = new Headers();
+ 		if (this.token) headers.set("Authorization", `Bearer ${this.token}`);
+-		const timeout = AbortSignal.timeout(15_000);
+ 		const response = await fetch(`${this.baseUrl}${path}`, {
+ 			headers,
+-			signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
++			signal: createTimeoutSignal("llamaRequestMs", signal),
+ 		});
+ 		let payload: unknown;
+ 		try {
+diff --git a/packages/coding-agent/src/extensions/llama/index.ts b/packages/coding-agent/src/extensions/llama/index.ts
+index 43af4660a8..cba3a72d43 100644
+--- a/packages/coding-agent/src/extensions/llama/index.ts
++++ b/packages/coding-agent/src/extensions/llama/index.ts
+@@ -1,4 +1,5 @@
+ import type { ExtensionAPI, ExtensionCommandContext } from "../../core/extensions/types.ts";
++import { createTimeoutSignal } from "../../core/timeouts.ts";
+ import { formatBytes, LlamaClient, type LlamaModelInfo, normalizeLlamaServerUrl } from "./client.ts";
+ import { findHuggingFaceToken, HuggingFaceClient } from "./huggingface.ts";
+ import { llamaModelIsLoaded } from "./model-kind.ts";
+@@ -45,7 +46,7 @@ export default function llamaExtension(pi: ExtensionAPI): void {
+ 		client: LlamaClient,
+ 		catalog?: LlamaModelInfo[],
+ 	): Promise<LlamaModelInfo[]> => {
+-		const signal = AbortSignal.timeout(15_000);
++		const signal = createTimeoutSignal("llamaRequestMs");
+ 		const current = catalog ?? (await client.list({ signal }));
+ 		provider.setCatalog(current, client.serverUrl);
+ 		const result = await ctx.modelRegistry.refresh({
+diff --git a/packages/coding-agent/src/extensions/mcp/cli.ts b/packages/coding-agent/src/extensions/mcp/cli.ts
+index c55bc80020..655d6e86de 100644
+--- a/packages/coding-agent/src/extensions/mcp/cli.ts
++++ b/packages/coding-agent/src/extensions/mcp/cli.ts
+@@ -11,6 +11,7 @@ import chalk from "chalk";
+ import { APP_NAME, CONFIG_DIR_NAME } from "../../config.ts";
+ import { validateMcpServerConfig } from "../../core/mcp-servers.ts";
+ import { ModelRuntime } from "../../core/model-runtime.ts";
++import { getTimeoutMs } from "../../core/timeouts.ts";
+ import { ProjectTrustStore } from "../../core/trust-manager.ts";
+ import { openBrowser } from "../../utils/open-browser.ts";
+ import { questionTerminal } from "../../utils/terminal-question.ts";
+@@ -77,8 +78,6 @@ Other options:
+ 
+ const HELP_HINT = chalk.dim(`Use "${APP_NAME} mcp --help" for usage.`);
+ 
+-const DEFAULT_LOGIN_TIMEOUT_SECONDS = 300;
+-
+ export interface McpCommandOptions {
+ 	cwd: string;
+ 	agentDir: string;
+@@ -300,7 +299,7 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
+ 				log(removed ? `Signed out of MCP server "${name}".` : `No stored credentials for MCP server "${name}".`);
+ 				return 0;
+ 			}
+-			const timeout = Number(parsed.values.get("timeout") ?? DEFAULT_LOGIN_TIMEOUT_SECONDS);
++			const timeout = Number(parsed.values.get("timeout") ?? Math.ceil(getTimeoutMs("mcpLoginMs") / 1000));
+ 			if (!Number.isFinite(timeout) || timeout <= 0) {
+ 				error("--timeout must be a positive number of seconds.");
+ 				return 1;
+diff --git a/packages/coding-agent/src/extensions/mcp/index.ts b/packages/coding-agent/src/extensions/mcp/index.ts
+index 4deb7f09fb..49d91a273d 100644
+--- a/packages/coding-agent/src/extensions/mcp/index.ts
++++ b/packages/coding-agent/src/extensions/mcp/index.ts
+@@ -48,6 +48,7 @@ import type {
+ 	ToolNamespace,
+ } from "../../core/extensions/types.ts";
+ import type { ModelRegistry } from "../../core/model-registry.ts";
++import { getTimeoutMs } from "../../core/timeouts.ts";
+ import { sliceHead } from "../../core/tools/truncate.ts";
+ import { openBrowser } from "../../utils/open-browser.ts";
+ import { CODEMODE_TOOL_NAME } from "../codemode/tool.ts";
+@@ -100,8 +101,6 @@ export interface McpExtensionOptions {
+ 	startupWaitMs?: number;
+ }
+ 
+-const DEFAULT_STARTUP_WAIT_MS = 10_000;
+-
+ const RESOURCE_TOOL_NAMES: ReadonlySet<string> = new Set([
+ 	LIST_MCP_RESOURCES_TOOL,
+ 	LIST_MCP_RESOURCE_TEMPLATES_TOOL,
+@@ -328,7 +327,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
+ 		let pending: Promise<unknown> | undefined;
+ 		/** Whether a prompt already waited for the startup connections since the session started. */
+ 		let waitedForStartup = false;
+-		const startupWaitMs = options.startupWaitMs ?? DEFAULT_STARTUP_WAIT_MS;
++		const startupWaitMs = options.startupWaitMs ?? getTimeoutMs("mcpStartupWaitMs");
+ 		/** Working directory of the session, for stdio servers. */
+ 		let sessionCwd = process.cwd();
+ 		let credentials = options.credentials;
+diff --git a/packages/coding-agent/src/extensions/mcp/oauth.ts b/packages/coding-agent/src/extensions/mcp/oauth.ts
+index 5a6aba3cd4..6d5b42ad52 100644
+--- a/packages/coding-agent/src/extensions/mcp/oauth.ts
++++ b/packages/coding-agent/src/extensions/mcp/oauth.ts
+@@ -34,11 +34,8 @@ import lockfile from "proper-lockfile";
+ import { APP_NAME, getAgentDir } from "../../config.ts";
+ import { type AuthStorageBackend, FileAuthStorageBackend } from "../../core/auth-storage.ts";
+ import { isClientMetadataDocumentCallback } from "../../core/mcp-servers.ts";
++import { getTimeoutMs } from "../../core/timeouts.ts";
+ 
+-/** A refresh lock that its holder stopped renewing (the process was killed) is taken over after this. */
+-const REFRESH_LOCK_STALE_MS = 20_000;
+-/** How long to wait for another process's refresh: longer than a stale lock lives. */
+-const REFRESH_LOCK_WAIT_MS = 25_000;
+ const REFRESH_LOCK_RETRY_MS = 100;
+ 
+ type StoredStates = Record<string, McpOAuthState>;
+@@ -105,9 +102,9 @@ export class McpOAuthCredentialStore {
+ 		const release = await lockfile
+ 			.lock(join(this.lockDir, `mcp-auth-refresh-${hash}`), {
+ 				realpath: false,
+-				stale: REFRESH_LOCK_STALE_MS,
++				stale: getTimeoutMs("mcpOauthLockStaleMs"),
+ 				retries: {
+-					retries: REFRESH_LOCK_WAIT_MS / REFRESH_LOCK_RETRY_MS,
++					retries: Math.max(1, Math.floor(getTimeoutMs("mcpOauthLockWaitMs") / REFRESH_LOCK_RETRY_MS)),
+ 					factor: 1,
+ 					minTimeout: REFRESH_LOCK_RETRY_MS,
+ 					maxTimeout: REFRESH_LOCK_RETRY_MS,
+diff --git a/packages/coding-agent/src/extensions/mcp/runtime.ts b/packages/coding-agent/src/extensions/mcp/runtime.ts
+index 60448e6b4d..93b1ebc0b3 100644
+--- a/packages/coding-agent/src/extensions/mcp/runtime.ts
++++ b/packages/coding-agent/src/extensions/mcp/runtime.ts
+@@ -40,6 +40,7 @@ import {
+ } from "@earendil-works/pi-mcp/oauth";
+ import { VERSION } from "../../config.ts";
+ import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
++import { getTimeoutMs } from "../../core/timeouts.ts";
+ import { sliceTail } from "../../core/tools/truncate.ts";
+ import type { McpServerEntry } from "./config.ts";
+ import type { McpServerLog } from "./log.ts";
+@@ -51,7 +52,6 @@ export { McpSignInCancelledError } from "@earendil-works/pi-mcp/oauth";
+ export { McpServerLog } from "./log.ts";
+ export { McpOAuthCredentialStore, signInMcpServer } from "./oauth.ts";
+ 
+-const DEFAULT_TIMEOUT_SECONDS = 60;
+ const STDERR_TAIL_CHARS = 2_000;
+ /** Delays between attempts to connect to an HTTP server that failed with a transient error. */
+ const CONNECT_RETRY_DELAYS_MS = [250, 1_000];
+@@ -65,7 +65,6 @@ const LISTEN_RETRY_DELAYS_MS = [1_000, 5_000, 30_000];
+  * Bounds `server/discover` of a stdio server started again after it rejected `initialize`. It already
+  * answered once; a legacy server that ignores the request must not hold up the error.
+  */
+-const RESTART_CONNECT_TIMEOUT_MS = 10_000;
+ 
+ /**
+  * `disconnected`: the connection dropped (for example the stdio server exited); the next call
+@@ -225,7 +224,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
+ 	}
+ 
+ 	get timeoutMs(): number {
+-		return (this.entry.config.timeout ?? DEFAULT_TIMEOUT_SECONDS) * 1000;
++		return this.entry.config.timeout !== undefined ? this.entry.config.timeout * 1000 : getTimeoutMs("mcpRequestMs");
+ 	}
+ 
+ 	/** Server URL when the server authenticates with OAuth. */
+@@ -365,7 +364,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
+ 		for (let attempt = 0; ; ) {
+ 			this.stderrTail = undefined;
+ 			try {
+-				return await this.connectOnce(protocol, rejected ? RESTART_CONNECT_TIMEOUT_MS : undefined);
++				return await this.connectOnce(protocol, rejected ? getTimeoutMs("mcpRestartConnectMs") : undefined);
+ 			} catch (error) {
+ 				// A stdio server that only speaks the stateless revision may exit after rejecting `initialize`
+ 				// (rmcp servers do), or refuse it on that process; start it once more with that revision.
+diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index f0cf810a4f..8bd019441d 100644
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -64,6 +64,7 @@ import {
+ import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
+ import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
+ import { SettingsManager } from "./core/settings-manager.ts";
++import { applySettingsTimeouts, createTimeoutSignal, getTimeoutMs } from "./core/timeouts.ts";
+ import { printTimings, resetTimings, time } from "./core/timings.ts";
+ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
+ import { builtInExtensions } from "./extensions/index.ts";
+@@ -133,8 +134,12 @@ async function runAuthLoginCommand(args: string[]): Promise<number> {
+ 	const agentDir = getAgentDir();
+ 	const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+ 	applyHttpProxySettings(settingsManager.getGlobalSettings().httpProxy);
++	applySettingsTimeouts(settingsManager);
+ 	configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
+-	const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false, signal: AbortSignal.timeout(15_000) });
++	const modelRuntime = await ModelRuntime.create({
++		allowModelNetwork: false,
++		signal: createTimeoutSignal("modelOperationMs"),
++	});
+ 
+ 	const controller = new AbortController();
+ 	const interrupt = () => controller.abort();
+@@ -154,7 +159,9 @@ async function runAuthLoginCommand(args: string[]): Promise<number> {
+ }
+ 
+ async function runAuthLogoutCommand(args: string[]): Promise<number> {
+-	const signal = AbortSignal.timeout(15_000);
++	const settingsManager = SettingsManager.create(process.cwd(), getAgentDir(), { projectTrusted: false });
++	applySettingsTimeouts(settingsManager);
++	const signal = createTimeoutSignal("modelOperationMs");
+ 	const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false, signal });
+ 	return runAuthLogout(args, {
+ 		modelRuntime,
+@@ -202,7 +209,9 @@ async function runAuthCommand(args: string[]): Promise<boolean> {
+ 			throw new AuthCommandError(parsed.diagnostics.map((diagnostic) => diagnostic.message).join("\n"));
+ 		}
+ 		if (command.kind !== "check") {
+-			const signal = AbortSignal.timeout(15_000);
++			const settingsManager = SettingsManager.create(process.cwd(), getAgentDir(), { projectTrusted: false });
++			applySettingsTimeouts(settingsManager);
++			const signal = createTimeoutSignal("modelOperationMs");
+ 			const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false, signal });
+ 			const credential = await resolveCredentialForPrint(
+ 				parsed,
+@@ -726,6 +735,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
+ 
+ 	const startupSettingsManager = SettingsManager.create(cwd, agentDir);
+ 	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
++	applySettingsTimeouts(startupSettingsManager);
+ 
+ 	// Experimental first-time setup: analytics opt-in.
+ 	// Runs before any runtime services are created so the chosen settings apply everywhere.
+@@ -824,11 +834,12 @@ export async function main(cliArgs: string[], options?: MainOptions) {
+ 			? false
+ 			: (cachedProjectTrust ?? parsed.projectTrustOverride ?? trustStore.get(cwd) ?? !hasTrustRequiringResources);
+ 		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
++		applySettingsTimeouts(runtimeSettingsManager);
+ 		const services = await createAgentSessionServices({
+ 			cwd,
+ 			agentDir,
+ 			settingsManager: runtimeSettingsManager,
+-			modelRuntimeSignal: AbortSignal.timeout(15_000),
++			modelRuntimeSignal: createTimeoutSignal("modelOperationMs"),
+ 			extensionFlagValues: parsed.unknownFlags,
+ 			resourceLoaderReloadOptions: shouldResolveProjectTrust
+ 				? {
+@@ -891,7 +902,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
+ 		const { scopedModels, diagnostics: modelScopeDiagnostics } =
+ 			modelPatterns && modelPatterns.length > 0
+ 				? await resolveModelScopeWithDiagnostics(modelPatterns, modelRuntime, {
+-						signal: AbortSignal.timeout(15_000),
++						signal: createTimeoutSignal("modelOperationMs"),
+ 					})
+ 				: { scopedModels: [], diagnostics: [] };
+ 		// Returned as diagnostics instead of printed: this factory runs again on /new, /resume and /fork,
+@@ -937,7 +948,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
+ 				printHelp(flags);
+ 			} else {
+ 				const pattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
+-				await listModels(modelRuntime, pattern, AbortSignal.timeout(15_000));
++				await listModels(modelRuntime, pattern, createTimeoutSignal("modelOperationMs"));
+ 			}
+ 			process.exit(0);
+ 		}
+@@ -1034,7 +1045,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
+ 	// RPC refreshes catalogs here in the background; interactive mode starts its refresh after TUI initialization.
+ 	if (!offlineMode && appMode === "rpc") {
+ 		const controller = new AbortController();
+-		const timeout = setTimeout(() => controller.abort(), 15_000);
++		const timeout = setTimeout(() => controller.abort(), getTimeoutMs("modelOperationMs"));
+ 		void modelRuntime
+ 			.refresh({ signal: controller.signal })
+ 			.catch(() => {})
+diff --git a/packages/coding-agent/src/modes/interactive/components/easter-egg-3d.ts b/packages/coding-agent/src/modes/interactive/components/easter-egg-3d.ts
+index ca70008f43..c5beaf8f20 100644
+--- a/packages/coding-agent/src/modes/interactive/components/easter-egg-3d.ts
++++ b/packages/coding-agent/src/modes/interactive/components/easter-egg-3d.ts
+@@ -12,6 +12,7 @@ import {
+ 	type TuiMouseEventResult,
+ 	visibleWidth,
+ } from "@earendil-works/pi-tui";
++import { getTimeoutMs } from "../../../core/timeouts.ts";
+ import { theme } from "../theme/theme.ts";
+ import { ARMIN_HEIGHT, ARMIN_WIDTH, isArminPixel } from "./armin.ts";
+ import { RADIUS_RAINBOW, type RadiusColors, radiusCaptions, radiusFrame } from "./easter-egg-radius.ts";
+@@ -1132,7 +1133,7 @@ export async function playEasterEgg3d(tui: TUI, screen: readonly string[], egg:
+ 	if (playing) return;
+ 	playing = true;
+ 	// Fading needs the terminal's actual default colors; the theme only knows its own.
+-	const reported = await tui.queryTerminalColors({ timeoutMs: 100 });
++	const reported = await tui.queryTerminalColors({ timeoutMs: getTimeoutMs("terminalQueryMs") });
+ 	const dark = theme.appearance === "dark";
+ 	const toRgbTuple = (rgb: { r: number; g: number; b: number } | undefined, fallback: Rgb): Rgb =>
+ 		rgb ? [rgb.r, rgb.g, rgb.b] : fallback;
+diff --git a/packages/coding-agent/src/modes/interactive/components/model-selector.ts b/packages/coding-agent/src/modes/interactive/components/model-selector.ts
+index d23313f322..31c8a8e49d 100644
+--- a/packages/coding-agent/src/modes/interactive/components/model-selector.ts
++++ b/packages/coding-agent/src/modes/interactive/components/model-selector.ts
+@@ -11,6 +11,7 @@ import {
+ 	type TUI,
+ } from "@earendil-works/pi-tui";
+ import type { ModelRuntime } from "../../../core/model-runtime.ts";
++import { getTimeoutMs } from "../../../core/timeouts.ts";
+ import { refreshModelCatalogs } from "../model-catalog-refresh.ts";
+ import { getDistinctModelName, getModelSearchPenalty, getModelSelectorSearchText } from "../model-search.ts";
+ import { theme } from "../theme/theme.ts";
+@@ -186,7 +187,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
+ 	}
+ 
+ 	private async refreshModels(): Promise<void> {
+-		const timeoutMs = 15_000;
++		const timeoutMs = getTimeoutMs("modelOperationMs");
+ 		let timedOut = false;
+ 		this.refreshTimeout = setTimeout(() => {
+ 			timedOut = true;
+diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+index 114d7c1ef3..d49becacc6 100644
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+@@ -132,6 +132,7 @@ import {
+ import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
+ import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
+ import { getSourcePackageKey, type SourceInfo } from "../../core/source-info.ts";
++import { createTimeoutSignal, getTimeoutMs } from "../../core/timeouts.ts";
+ import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
+ import type { TruncationResult } from "../../core/tools/truncate.ts";
+ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
+@@ -327,10 +328,6 @@ function isDeadTerminalError(error: unknown): boolean {
+ 	return code !== undefined && DEAD_TERMINAL_ERROR_CODES.has(code);
+ }
+ 
+-// How long session cleanup may run after the terminal is lost. Nobody is left to press Ctrl+C or
+-// close the window, so a hung session_shutdown handler must not keep a headless pi alive (#4144).
+-const TERMINAL_LOST_EXIT_TIMEOUT_MS = 5000;
+-
+ export function formatCrashExtensionHint(extensionMatches: readonly string[] | undefined): string | undefined {
+ 	const matches = Array.isArray(extensionMatches)
+ 		? extensionMatches.filter((match): match is string => typeof match === "string" && match.length > 0)
+@@ -1319,7 +1316,7 @@ export class InteractiveMode {
+ 
+ 		if (!process.env.PI_OFFLINE) {
+ 			const controller = new AbortController();
+-			const timeout = setTimeout(() => controller.abort(), 15_000);
++			const timeout = setTimeout(() => controller.abort(), getTimeoutMs("modelOperationMs"));
+ 			void refreshModelCatalogs(this.session.modelRuntime, controller.signal)
+ 				.then(() => this.updateAvailableProviderCount())
+ 				.catch(() => {})
+@@ -1455,7 +1452,7 @@ export class InteractiveMode {
+ 				const timer = setTimeout(() => {
+ 					proc.kill();
+ 					resolve(undefined);
+-				}, 2000);
++				}, getTimeoutMs("tmuxProbeMs"));
+ 
+ 				proc.stdout?.on("data", (data) => {
+ 					stdout += data.toString();
+@@ -4638,7 +4635,7 @@ export class InteractiveMode {
+ 			// handleTerminalLost's timeout, and the restore writes fail harmlessly.
+ 			await this.runtimeHost.dispose();
+ 			this.themeController.disableAutoSync();
+-			await this.ui.terminal.drainInput(1000);
++			await this.ui.terminal.drainInput(getTimeoutMs("inputDrainMs"));
+ 			this.stop();
+ 			await flushStdout();
+ 			killTrackedDetachedChildren();
+@@ -4651,7 +4648,7 @@ export class InteractiveMode {
+ 		// Drain any in-flight Kitty key release events before stopping.
+ 		// This prevents escape sequences from leaking to the parent shell over slow SSH.
+ 		this.themeController.disableAutoSync();
+-		await this.ui.terminal.drainInput(1000);
++		await this.ui.terminal.drainInput(getTimeoutMs("inputDrainMs"));
+ 		// The user ended pi, so the terminal must not bring it back. Signal shutdowns above keep the command.
+ 		this.programResume?.clear();
+ 
+@@ -4691,7 +4688,7 @@ export class InteractiveMode {
+ 			killTrackedDetachedChildren();
+ 			process.exit(129);
+ 		};
+-		setTimeout(exit, TERMINAL_LOST_EXIT_TIMEOUT_MS);
++		setTimeout(exit, getTimeoutMs("terminalLostExitMs"));
+ 		if (this.isShuttingDown) return;
+ 		this.isShuttingDown = true;
+ 		this.recordCrash("terminal_lost", error);
+@@ -5606,7 +5603,7 @@ export class InteractiveMode {
+ 		const timeout = setTimeout(() => {
+ 			timedOut = true;
+ 			controller.abort();
+-		}, 15_000);
++		}, getTimeoutMs("modelOperationMs"));
+ 		try {
+ 			const result = await refreshModelCatalogs(this.session.modelRuntime, controller.signal);
+ 			if (result.aborted && timedOut) {
+@@ -5801,7 +5798,7 @@ export class InteractiveMode {
+ 			const timeout = setTimeout(() => {
+ 				timedOut = true;
+ 				controller.abort();
+-			}, 15_000);
++			}, getTimeoutMs("modelOperationMs"));
+ 			const selector = new ScopedModelsSelectorComponent(
+ 				{
+ 					allModels: availableModels,
+@@ -6227,7 +6224,7 @@ export class InteractiveMode {
+ 	}
+ 
+ 	private async getLogoutProviderOptions(): Promise<AuthSelectorProvider[]> {
+-		return (await this.session.modelRuntime.listCredentials({ signal: AbortSignal.timeout(15_000) }))
++		return (await this.session.modelRuntime.listCredentials({ signal: createTimeoutSignal("modelOperationMs") }))
+ 			.map(({ providerId, type }): AuthSelectorProvider => {
+ 				const provider = this.session.modelRuntime.getProvider(providerId);
+ 				return {
+@@ -6431,7 +6428,7 @@ export class InteractiveMode {
+ 
+ 					try {
+ 						await this.session.modelRuntime.logout(providerOption.id, {
+-							signal: AbortSignal.timeout(15_000),
++							signal: createTimeoutSignal("modelOperationMs"),
+ 						});
+ 						await this.updateAvailableProviderCount();
+ 						const message =
+@@ -6554,7 +6551,7 @@ export class InteractiveMode {
+ 		}
+ 
+ 		const controller = new AbortController();
+-		const timeout = setTimeout(() => controller.abort(), 15_000);
++		const timeout = setTimeout(() => controller.abort(), getTimeoutMs("modelOperationMs"));
+ 		void session.modelRuntime
+ 			.refresh({ providers: [providerId], signal: controller.signal })
+ 			.then(async (result) => {
+diff --git a/packages/coding-agent/src/modes/interactive/theme/theme-controller.ts b/packages/coding-agent/src/modes/interactive/theme/theme-controller.ts
+index 6c528cca1c..96c49033d9 100644
+--- a/packages/coding-agent/src/modes/interactive/theme/theme-controller.ts
++++ b/packages/coding-agent/src/modes/interactive/theme/theme-controller.ts
+@@ -1,5 +1,6 @@
+ import type { RgbColor, TerminalColors, TUI } from "@earendil-works/pi-tui";
+ import type { SettingsManager } from "../../../core/settings-manager.ts";
++import { getTimeoutMs } from "../../../core/timeouts.ts";
+ import {
+ 	getTerminalTheme,
+ 	initTheme,
+@@ -22,7 +23,6 @@ type ThemeResult = { success: boolean; error?: string };
+  * the trailing DA1 request right after the color replies, so this only matters for terminals that
+  * answer neither. Replies arriving later still apply.
+  */
+-const TERMINAL_QUERY_TIMEOUT_MS = 100;
+ 
+ /**
+  * Query the terminal's colors and pass them to `apply` when the query completes or times out, and again
+@@ -31,7 +31,7 @@ const TERMINAL_QUERY_TIMEOUT_MS = 100;
+ export function requestTerminalColors(ui: TUI, apply: (colors: TerminalColors) => void): Promise<void> {
+ 	let query: Promise<TerminalColors>;
+ 	try {
+-		query = ui.queryTerminalColors({ timeoutMs: TERMINAL_QUERY_TIMEOUT_MS, onLateReply: apply });
++		query = ui.queryTerminalColors({ timeoutMs: getTimeoutMs("terminalQueryMs"), onLateReply: apply });
+ 	} catch {
+ 		// Treat a failed query like a terminal that does not report colors.
+ 		query = Promise.resolve({});
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-client.ts b/packages/coding-agent/src/modes/rpc/rpc-client.ts
+index 94ee29fbf0..033f9c022a 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-client.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-client.ts
+@@ -11,6 +11,7 @@ import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "..
+ import type { BashResult } from "../../core/bash-executor.ts";
+ import type { CompactionResult } from "../../core/compaction/index.ts";
+ import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
++import { getTimeoutMs } from "../../core/timeouts.ts";
+ import type { JsonAgentSessionEvent } from "../json-event.ts";
+ import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
+ import type { RpcCommand, RpcResponse, RpcSessionState, RpcSlashCommand } from "./rpc-types.ts";
+@@ -154,7 +155,7 @@ export class RpcClient {
+ 			const timeout = setTimeout(() => {
+ 				this.process?.kill("SIGKILL");
+ 				resolve();
+-			}, 1000);
++			}, getTimeoutMs("rpcStopWaitMs"));
+ 
+ 			this.process?.on("exit", () => {
+ 				clearTimeout(timeout);
+@@ -468,7 +469,7 @@ export class RpcClient {
+ 	 * Wait for agent to become idle (no streaming).
+ 	 * Resolves when agent_settled event is received.
+ 	 */
+-	waitForIdle(timeout = 60000): Promise<void> {
++	waitForIdle(timeout = getTimeoutMs("rpcWaitMs")): Promise<void> {
+ 		return new Promise((resolve, reject) => {
+ 			const timer = setTimeout(() => {
+ 				unsubscribe();
+@@ -488,7 +489,7 @@ export class RpcClient {
+ 	/**
+ 	 * Collect events until agent becomes idle.
+ 	 */
+-	collectEvents(timeout = 60000): Promise<JsonAgentSessionEvent[]> {
++	collectEvents(timeout = getTimeoutMs("rpcWaitMs")): Promise<JsonAgentSessionEvent[]> {
+ 		return new Promise((resolve, reject) => {
+ 			const events: JsonAgentSessionEvent[] = [];
+ 			const timer = setTimeout(() => {
+@@ -510,7 +511,11 @@ export class RpcClient {
+ 	/**
+ 	 * Send prompt and wait for completion, returning all events.
+ 	 */
+-	async promptAndWait(message: string, images?: ImageContent[], timeout = 60000): Promise<JsonAgentSessionEvent[]> {
++	async promptAndWait(
++		message: string,
++		images?: ImageContent[],
++		timeout = getTimeoutMs("rpcWaitMs"),
++	): Promise<JsonAgentSessionEvent[]> {
+ 		const eventsPromise = this.collectEvents(timeout);
+ 		await this.prompt(message, images);
+ 		return eventsPromise;
+@@ -580,7 +585,7 @@ export class RpcClient {
+ 			const timeout = setTimeout(() => {
+ 				this.pendingRequests.delete(id);
+ 				reject(new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.stderr}`));
+-			}, 30000);
++			}, getTimeoutMs("rpcRequestMs"));
+ 
+ 			this.pendingRequests.set(id, {
+ 				resolve: (response) => {
+diff --git a/packages/coding-agent/src/package-manager-cli.ts b/packages/coding-agent/src/package-manager-cli.ts
+index ce7e282511..adecacb9a5 100644
+--- a/packages/coding-agent/src/package-manager-cli.ts
++++ b/packages/coding-agent/src/package-manager-cli.ts
+@@ -38,6 +38,7 @@ import { DefaultPackageManager, isOfflineModeEnabled } from "./core/package-mana
+ import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
+ import { DefaultResourceLoader, formatPackageInstallWarning, isBuiltinExtension } from "./core/resource-loader.ts";
+ import { SettingsManager } from "./core/settings-manager.ts";
++import { applySettingsTimeouts, getTimeoutMs } from "./core/timeouts.ts";
+ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
+ import { spawnProcess, spawnProcessSync, waitForChildProcess } from "./utils/child-process.ts";
+ import { canonicalizePath, getCwdRelativePath } from "./utils/paths.ts";
+@@ -634,8 +635,10 @@ function updateTargetIncludesExtensions(target: UpdateTarget): boolean {
+ }
+ 
+ async function refreshModelCatalogs(agentDir: string): Promise<void> {
++	const settingsManager = SettingsManager.create(process.cwd(), agentDir, { projectTrusted: false });
++	applySettingsTimeouts(settingsManager);
+ 	const controller = new AbortController();
+-	const timeout = setTimeout(() => controller.abort(), 15_000);
++	const timeout = setTimeout(() => controller.abort(), getTimeoutMs("modelOperationMs"));
+ 	try {
+ 		const modelRuntime = await ModelRuntime.create({
+ 			authPath: join(agentDir, "auth.json"),
+@@ -933,6 +936,7 @@ async function createCommandSettingsManager(options: {
+ 	if (options.useSavedProjectTrustOnly) {
+ 		const savedProjectTrusted = trustStore.get(options.cwd) === true;
+ 		settingsManager.setProjectTrusted(options.projectTrustOverride ?? savedProjectTrusted);
++		applySettingsTimeouts(settingsManager);
+ 		return { settingsManager, projectTrustWarnings };
+ 	}
+ 
+@@ -965,6 +969,7 @@ async function createCommandSettingsManager(options: {
+ 		onExtensionError: (message) => projectTrustWarnings.push(message),
+ 	});
+ 	settingsManager.setProjectTrusted(projectTrusted);
++	applySettingsTimeouts(settingsManager);
+ 	return { settingsManager, projectTrustWarnings };
+ }
+ 
+diff --git a/packages/coding-agent/src/utils/child-process.ts b/packages/coding-agent/src/utils/child-process.ts
+index b152444d6c..bba2292848 100644
+--- a/packages/coding-agent/src/utils/child-process.ts
++++ b/packages/coding-agent/src/utils/child-process.ts
+@@ -12,8 +12,7 @@ import {
+ } from "node:child_process";
+ import type { Readable } from "node:stream";
+ import crossSpawn from "cross-spawn";
+-
+-const EXIT_STDIO_GRACE_MS = 100;
++import { getTimeoutMs } from "../core/timeouts.ts";
+ 
+ export function spawnProcess(
+ 	command: string,
+@@ -87,7 +86,7 @@ export function waitForChildProcess(child: ChildProcess): Promise<number | null>
+ 
+ 		const armIdleTimer = () => {
+ 			if (postExitTimer) clearTimeout(postExitTimer);
+-			postExitTimer = setTimeout(() => finalize(exitCode), EXIT_STDIO_GRACE_MS);
++			postExitTimer = setTimeout(() => finalize(exitCode), getTimeoutMs("childStdioGraceMs"));
+ 		};
+ 
+ 		const onData = () => {
+diff --git a/packages/coding-agent/src/utils/clipboard-command.ts b/packages/coding-agent/src/utils/clipboard-command.ts
+index 66601ab8cf..de4ac99a78 100644
+--- a/packages/coding-agent/src/utils/clipboard-command.ts
++++ b/packages/coding-agent/src/utils/clipboard-command.ts
+@@ -1,4 +1,5 @@
+ import { spawn } from "node:child_process";
++import { getTimeoutMs } from "../core/timeouts.ts";
+ 
+ /** Undefined means the command failed; an empty buffer is a successful result. */
+ export function runClipboardCommand(
+@@ -34,7 +35,7 @@ export function runClipboardCommand(
+ 			child.stdin?.destroy();
+ 			finish(undefined);
+ 		};
+-		const timer = setTimeout(abort, options?.timeoutMs ?? 3000);
++		const timer = setTimeout(abort, options?.timeoutMs ?? getTimeoutMs("clipboardCommandMs"));
+ 		child.on("error", () => finish(undefined));
+ 		child.on("close", (code) => {
+ 			if (!settled) finish(code === 0 ? Buffer.concat(chunks, length) : undefined);
+diff --git a/packages/coding-agent/src/utils/clipboard-image.ts b/packages/coding-agent/src/utils/clipboard-image.ts
+index 7125cbc11b..843ceb27f6 100644
+--- a/packages/coding-agent/src/utils/clipboard-image.ts
++++ b/packages/coding-agent/src/utils/clipboard-image.ts
+@@ -4,6 +4,7 @@ import { readFileSync, unlinkSync } from "fs";
+ import { tmpdir } from "os";
+ import { join } from "path";
+ 
++import { getTimeoutMs } from "../core/timeouts.ts";
+ import { runClipboardCommand } from "./clipboard-command.ts";
+ import { detectSupportedImageMimeType } from "./mime.ts";
+ import { loadPhoton } from "./photon.ts";
+@@ -16,9 +17,6 @@ export type ClipboardImage = {
+ 
+ const SUPPORTED_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+ 
+-const DEFAULT_LIST_TIMEOUT_MS = 1000;
+-const DEFAULT_POWERSHELL_TIMEOUT_MS = 5000;
+-
+ export function isWaylandSession(env: NodeJS.ProcessEnv = process.env): boolean {
+ 	return Boolean(env.WAYLAND_DISPLAY) || env.XDG_SESSION_TYPE === "wayland";
+ }
+@@ -89,7 +87,7 @@ async function convertToPng(bytes: Uint8Array): Promise<Uint8Array | null> {
+ // Undefined means the backend failed; null means it has no image. An empty
+ // Wayland clipboard must not fall through to stale X11 clipboard contents.
+ async function readClipboardImageViaWlPaste(): Promise<ClipboardImage | null | undefined> {
+-	const list = await runClipboardCommand("wl-paste", ["--list-types"], { timeoutMs: DEFAULT_LIST_TIMEOUT_MS });
++	const list = await runClipboardCommand("wl-paste", ["--list-types"], { timeoutMs: getTimeoutMs("clipboardListMs") });
+ 	if (list === undefined) return undefined;
+ 
+ 	const types = list
+@@ -120,7 +118,7 @@ async function readClipboardImageViaPowerShell(): Promise<ClipboardImage | null>
+ 
+ 	try {
+ 		const winPathResult = await runClipboardCommand("wslpath", ["-w", tmpFile], {
+-			timeoutMs: DEFAULT_LIST_TIMEOUT_MS,
++			timeoutMs: getTimeoutMs("clipboardListMs"),
+ 		});
+ 		if (winPathResult === undefined) {
+ 			return null;
+@@ -141,7 +139,7 @@ async function readClipboardImageViaPowerShell(): Promise<ClipboardImage | null>
+ 		].join("; ");
+ 
+ 		const result = await runClipboardCommand("powershell.exe", ["-NoProfile", "-Command", psScript], {
+-			timeoutMs: DEFAULT_POWERSHELL_TIMEOUT_MS,
++			timeoutMs: getTimeoutMs("clipboardIoMs"),
+ 		});
+ 		if (result === undefined) {
+ 			return null;
+@@ -171,7 +169,7 @@ async function readClipboardImageViaPowerShell(): Promise<ClipboardImage | null>
+ 
+ async function readClipboardImageViaXclip(): Promise<ClipboardImage | null | undefined> {
+ 	const targets = await runClipboardCommand("xclip", ["-selection", "clipboard", "-t", "TARGETS", "-o"], {
+-		timeoutMs: DEFAULT_LIST_TIMEOUT_MS,
++		timeoutMs: getTimeoutMs("clipboardListMs"),
+ 	});
+ 
+ 	if (targets === undefined) return undefined;
+diff --git a/packages/coding-agent/src/utils/clipboard.ts b/packages/coding-agent/src/utils/clipboard.ts
+index 1f30de7c2f..1f8e82948b 100644
+--- a/packages/coding-agent/src/utils/clipboard.ts
++++ b/packages/coding-agent/src/utils/clipboard.ts
+@@ -3,6 +3,7 @@ import { unlinkSync, writeFileSync } from "node:fs";
+ import { platform, tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { getNativeClipboard } from "@earendil-works/pi-tui";
++import { getTimeoutMs } from "../core/timeouts.ts";
+ import { runClipboardCommand } from "./clipboard-command.ts";
+ import { isWSL } from "./wsl.ts";
+ 
+@@ -35,13 +36,15 @@ async function copyViaWindowsClipboard(text: string): Promise<boolean> {
+ 	const tmpFile = join(tmpdir(), `pi-wsl-clip-${randomUUID()}.txt`);
+ 	try {
+ 		writeFileSync(tmpFile, text, { encoding: "utf8", mode: 0o600 });
+-		const winPath = (await runClipboardCommand("wslpath", ["-w", tmpFile], { timeoutMs: 1000 }))
++		const winPath = (
++			await runClipboardCommand("wslpath", ["-w", tmpFile], { timeoutMs: getTimeoutMs("clipboardListMs") })
++		)
+ 			?.toString("utf8")
+ 			.trim();
+ 		if (!winPath) return false;
+ 		const script = `Set-Clipboard -Value ([System.IO.File]::ReadAllText('${winPath.replaceAll("'", "''")}', [System.Text.Encoding]::UTF8))`;
+ 		const result = await runClipboardCommand("powershell.exe", ["-NoProfile", "-Command", script], {
+-			timeoutMs: 5000,
++			timeoutMs: getTimeoutMs("clipboardIoMs"),
+ 		});
+ 		return result !== undefined;
+ 	} catch {
+@@ -67,7 +70,7 @@ export async function readClipboardText(): Promise<string | null> {
+ 		}
+ 	}
+ 	for (const [command, args] of commands) {
+-		const bytes = await runClipboardCommand(command, args, { timeoutMs: 5000 });
++		const bytes = await runClipboardCommand(command, args, { timeoutMs: getTimeoutMs("clipboardIoMs") });
+ 		if (bytes !== undefined) return bytes.toString("utf8") || null;
+ 	}
+ 	try {
+@@ -112,7 +115,10 @@ export async function copyToClipboard(text: string): Promise<void> {
+ 			}
+ 		}
+ 		for (const [command, args] of commands) {
+-			if ((await runClipboardCommand(command, args, { input: text, timeoutMs: 5000 })) !== undefined) {
++			if (
++				(await runClipboardCommand(command, args, { input: text, timeoutMs: getTimeoutMs("clipboardIoMs") })) !==
++				undefined
++			) {
+ 				copied = true;
+ 				break;
+ 			}
+diff --git a/packages/coding-agent/src/utils/flush-stdout.ts b/packages/coding-agent/src/utils/flush-stdout.ts
+index 2eb048f05e..80a4906da6 100644
+--- a/packages/coding-agent/src/utils/flush-stdout.ts
++++ b/packages/coding-agent/src/utils/flush-stdout.ts
+@@ -1,4 +1,4 @@
+-const STDOUT_FLUSH_TIMEOUT_MS = 1000;
++import { getTimeoutMs } from "../core/timeouts.ts";
+ 
+ /**
+  * Wait until stdout has written everything queued before this call, for at most one second.
+@@ -15,7 +15,7 @@ export function flushStdout(): Promise<void> {
+ 			if (!error) process.stdout.off("error", finish);
+ 			resolve();
+ 		};
+-		const timer = setTimeout(finish, STDOUT_FLUSH_TIMEOUT_MS);
++		const timer = setTimeout(finish, getTimeoutMs("stdoutFlushMs"));
+ 		process.stdout.on("error", finish);
+ 		process.stdout.write("", finish);
+ 	});
+diff --git a/packages/coding-agent/src/utils/shell.ts b/packages/coding-agent/src/utils/shell.ts
+index e6796bdaea..f73971b11f 100644
+--- a/packages/coding-agent/src/utils/shell.ts
++++ b/packages/coding-agent/src/utils/shell.ts
+@@ -2,6 +2,7 @@ import { accessSync, constants } from "node:fs";
+ import { delimiter, join, win32 } from "node:path";
+ import { spawn, spawnSync } from "child_process";
+ import { getBinDir } from "../config.ts";
++import { getTimeoutMs } from "../core/timeouts.ts";
+ 
+ export interface ShellConfig {
+ 	shell: string;
+@@ -73,7 +74,7 @@ function findExecutableOnPath(executable: string): string | null {
+ 		try {
+ 			const result = spawnSync("where", [executable], {
+ 				encoding: "utf-8",
+-				timeout: 5000,
++				timeout: getTimeoutMs("shellProbeMs"),
+ 				windowsHide: true,
+ 			});
+ 			if (result.status === 0 && result.stdout) {
+@@ -90,7 +91,7 @@ function findExecutableOnPath(executable: string): string | null {
+ 
+ 	// Unix: Use 'which' and trust its output (handles Termux and special filesystems)
+ 	try {
+-		const result = spawnSync("which", [executable], { encoding: "utf-8", timeout: 5000 });
++		const result = spawnSync("which", [executable], { encoding: "utf-8", timeout: getTimeoutMs("shellProbeMs") });
+ 		if (result.status === 0 && result.stdout) {
+ 			const firstMatch = result.stdout.trim().split(/\r?\n/)[0];
+ 			if (firstMatch) {
+@@ -117,7 +118,11 @@ const GIT_FOR_WINDOWS_SHELL_SUFFIX = win32.join("usr", "bin", "sh.exe");
+ function findGitBashOfGitOnPath(): string | null {
+ 	const git = findExecutableOnPath("git.exe");
+ 	if (!git) return null;
+-	const result = spawnSync(git, ["var", "GIT_SHELL_PATH"], { encoding: "utf-8", timeout: 5000, windowsHide: true });
++	const result = spawnSync(git, ["var", "GIT_SHELL_PATH"], {
++		encoding: "utf-8",
++		timeout: getTimeoutMs("shellProbeMs"),
++		windowsHide: true,
++	});
+ 	if (result.status !== 0) return null;
+ 	const gitShell = win32.normalize(result.stdout.trim());
+ 	if (!gitShell.toLowerCase().endsWith(`\\${GIT_FOR_WINDOWS_SHELL_SUFFIX}`)) return null;
+@@ -290,7 +295,7 @@ export function killTrackedDetachedChildren(): void {
+ 		const pidArgs = [...trackedDetachedChildPids].flatMap((pid) => ["/PID", String(pid)]);
+ 		spawnSync(getTaskkillPath(), ["/F", "/T", ...pidArgs], {
+ 			stdio: "ignore",
+-			timeout: 2000,
++			timeout: getTimeoutMs("processKillWaitMs"),
+ 			windowsHide: true,
+ 		});
+ 	} else {
+diff --git a/packages/coding-agent/src/utils/tools-manager.ts b/packages/coding-agent/src/utils/tools-manager.ts
+index 800bc6f8f5..b1d65e0e73 100644
+--- a/packages/coding-agent/src/utils/tools-manager.ts
++++ b/packages/coding-agent/src/utils/tools-manager.ts
+@@ -6,11 +6,9 @@ import { join } from "path";
+ import { Readable } from "stream";
+ import { pipeline } from "stream/promises";
+ import { getBinDir, VERSION } from "../config.ts";
++import { getTimeoutMs } from "../core/timeouts.ts";
+ import { fetchWithRetry } from "./management-http.ts";
+ 
+-const NETWORK_TIMEOUT_MS = 10_000;
+-const DOWNLOAD_TIMEOUT_MS = 120_000;
+-
+ function isOfflineModeEnabled(): boolean {
+ 	const value = process.env.PI_OFFLINE;
+ 	if (!value) return false;
+@@ -104,7 +102,7 @@ export async function getLatestVersion(repo: string): Promise<string> {
+ 			headers: { "User-Agent": formatUserAgent({ userAgent: "detailed", version: VERSION, client: "" }) },
+ 			redirect: "manual",
+ 		},
+-		{ timeoutMs: NETWORK_TIMEOUT_MS },
++		{ timeoutMs: getTimeoutMs("networkMs") },
+ 	);
+ 
+ 	// Only the status and headers matter here. Discard the body so the
+@@ -129,7 +127,7 @@ export async function getLatestVersion(repo: string): Promise<string> {
+ 
+ // Download a file from URL
+ async function downloadFile(url: string, dest: string): Promise<void> {
+-	const response = await fetchWithRetry(url, undefined, { timeoutMs: DOWNLOAD_TIMEOUT_MS });
++	const response = await fetchWithRetry(url, undefined, { timeoutMs: getTimeoutMs("downloadMs") });
+ 
+ 	if (!response.ok) {
+ 		throw new Error(`Download failed with HTTP ${response.status}: ${url}`);
+diff --git a/packages/coding-agent/src/utils/version-check.ts b/packages/coding-agent/src/utils/version-check.ts
+index a09a3d0003..464c0055c8 100644
+--- a/packages/coding-agent/src/utils/version-check.ts
++++ b/packages/coding-agent/src/utils/version-check.ts
+@@ -1,9 +1,9 @@
+ import { compare, valid } from "semver";
++import { getTimeoutMs } from "../core/timeouts.ts";
+ import { fetchWithRetry } from "./management-http.ts";
+ import { getPiUserAgent } from "./pi-user-agent.ts";
+ 
+ const LATEST_VERSION_URL = "https://pi.dev/api/latest-version";
+-const DEFAULT_VERSION_CHECK_TIMEOUT_MS = 10000;
+ 
+ export interface LatestPiRelease {
+ 	version: string;
+@@ -64,7 +64,7 @@ export async function getLatestPiRelease(
+ 		},
+ 		{
+ 			maxRetries: options.retry ? 2 : 0,
+-			timeoutMs: options.timeoutMs ?? DEFAULT_VERSION_CHECK_TIMEOUT_MS,
++			timeoutMs: options.timeoutMs ?? getTimeoutMs("networkMs"),
+ 		},
+ 	);
+ 	if (!response.ok) return undefined;
+diff --git a/packages/coding-agent/test/timeouts.test.ts b/packages/coding-agent/test/timeouts.test.ts
+new file mode 100644
+index 0000000000..d08a6786d0
+--- /dev/null
++++ b/packages/coding-agent/test/timeouts.test.ts
+@@ -0,0 +1,96 @@
++import { resetTimeoutOverrides } from "@earendil-works/pi-ai/utils/timeouts";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { resolveConfigValueUncached } from "../src/core/resolve-config-value.ts";
++import { SettingsManager } from "../src/core/settings-manager.ts";
++import {
++	applySettingsTimeouts,
++	createTimeoutSignal,
++	getTimeoutMs,
++	parseTimeoutSettings,
++	TIMEOUT_DEFAULTS,
++} from "../src/core/timeouts.ts";
++
++beforeEach(() => {
++	resetTimeoutOverrides();
++});
++
++afterEach(() => {
++	resetTimeoutOverrides();
++	vi.unstubAllEnvs();
++});
++
++describe("coding-agent timeout settings", () => {
++	it("keeps the existing timeout defaults", () => {
++		expect(TIMEOUT_DEFAULTS).toMatchObject({
++			oauthRefreshMs: 15_000,
++			credentialCommandMs: 10_000,
++			modelOperationMs: 15_000,
++			modelCatalogDiscoveryMs: 5_000,
++			remoteCatalogAttemptMs: 4_000,
++			httpFamilyAttemptMs: 2_000,
++			networkMs: 10_000,
++			downloadMs: 120_000,
++			mcpLoginMs: 300_000,
++			mcpRequestMs: 60_000,
++			mcpRestartConnectMs: 10_000,
++			mcpStartupWaitMs: 10_000,
++			llamaRequestMs: 15_000,
++			terminalQueryMs: 100,
++			terminalLostExitMs: 5_000,
++			stdoutFlushMs: 1_000,
++			clipboardCommandMs: 3_000,
++			clipboardListMs: 1_000,
++			clipboardIoMs: 5_000,
++			shellProbeMs: 5_000,
++			processKillWaitMs: 2_000,
++			codemodeWorkerWaitMs: 60_000,
++			codemodePendingWaitMs: 60_000,
++			execForceKillMs: 5_000,
++			childStdioGraceMs: 100,
++			rpcStopWaitMs: 1_000,
++			rpcRequestMs: 30_000,
++			rpcWaitMs: 60_000,
++		});
++	});
++
++	it("applies settings and lets environment variables take precedence", () => {
++		const settings = SettingsManager.inMemory({
++			timeouts: { credentialCommandMs: 60_000, modelOperationMs: 120_000 },
++		});
++		applySettingsTimeouts(settings);
++		expect(getTimeoutMs("credentialCommandMs")).toBe(60_000);
++		expect(getTimeoutMs("modelOperationMs")).toBe(120_000);
++
++		vi.stubEnv("PI_TIMEOUT_MODEL_OPERATION_MS", "30000");
++		expect(getTimeoutMs("modelOperationMs")).toBe(30_000);
++		expect(getTimeoutMs("credentialCommandMs")).toBe(60_000);
++	});
++
++	it("validates the timeouts setting", () => {
++		const settings = SettingsManager.inMemory();
++		expect(settings.getTimeoutSettings()).toEqual({});
++		expect(parseTimeoutSettings({ unknownKey: 10, credentialCommandMs: 5 })).toEqual({ credentialCommandMs: 5 });
++		expect(() => parseTimeoutSettings({ credentialCommandMs: 0 })).toThrow(
++			"Invalid timeouts.credentialCommandMs setting",
++		);
++		expect(() => parseTimeoutSettings("disabled")).toThrow("Invalid timeouts setting");
++	});
++
++	it("uses the configured credential command timeout", () => {
++		vi.stubEnv("PI_TIMEOUT_CREDENTIAL_COMMAND_MS", "100");
++		const startedAt = Date.now();
++		expect(resolveConfigValueUncached("!node -e \"setTimeout(() => console.log('late'), 1000)\"")).toBeUndefined();
++		expect(Date.now() - startedAt).toBeLessThan(900);
++	});
++
++	it("aborts a model operation after the configured startup timeout", async () => {
++		const settings = SettingsManager.inMemory({ timeouts: { modelOperationMs: 40 } });
++		applySettingsTimeouts(settings);
++		const signal = createTimeoutSignal("modelOperationMs");
++		expect(signal.aborted).toBe(false);
++		await new Promise<void>((resolve) => {
++			signal.addEventListener("abort", () => resolve(), { once: true });
++		});
++		expect(signal.aborted).toBe(true);
++	});
++});
